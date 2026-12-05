@@ -225,6 +225,12 @@
       );
     }
   
+    static getPersistentParent(model) {
+      let parent = model.getParent?.();
+      while (parent?.ephemeral) parent = parent.getParent();
+      return parent ?? null;
+    }
+  
     static getModelType(item) {
       if (item instanceof Container) return 'container';
       if (typeof TextItem !== 'undefined' && item instanceof TextItem) return 'text';
@@ -356,11 +362,16 @@
       this.observable.fireFieldListener('addContainer', container);
     }
   
-    addNewComponent(name = null) {
+    addNewComponent(name = null, { sourceConnectable = null } = {}) {
       const normalizedName = typeof name === 'string' && name.trim()
         ? name.trim()
         : Workspace.getDefaultComponentName();
       const component = new Component(normalizedName, this.getWorkspaceUniqueId(), this.logger);
+      if (sourceConnectable instanceof Property) {
+        component.addProperty(sourceConnectable.name);
+      } else {
+        component.addChannel(sourceConnectable?.name ?? 'channel');
+      }
       this.addComponent(component);
       return component;
     }
@@ -619,11 +630,60 @@
     //   deleteItem.softDelete();
     // }
   
-    connectConnectables(connectable1, connectable2) {
+    connectConnectables(connectable1, connectable2, { ephemeral = false, animateCreation = false } = {}) {
       const connection = new Connection(connectable1, connectable2, this.logger);
+      connection.ephemeral = ephemeral || Boolean(connectable1.parent?.ephemeral || connectable2.parent?.ephemeral);
+      connection.animateCreation = animateCreation;
       this.items.push(connection);
       this.observable.fireFieldListener('addConnection', connection);
       return connection;
+    }
+  
+    connectForExecution(component, sourceName, targetComponentName, targetName) {
+      const components = this.getComponents().filter((item) => !item.isSoftDeleted());
+      if (!components.includes(component)) return;
+  
+      const targets = components.filter((item) => item !== component && item.name === targetComponentName);
+      if (targets.length !== 1) return;
+  
+      const sourceEndpoints = component.getConnectables().filter((item) => item.name === sourceName && !item.deletable.isDeleted());
+      const targetEndpoints = targets[0].getConnectables().filter((item) => item.name === targetName && !item.deletable.isDeleted());
+      if (sourceEndpoints.length !== 1 || targetEndpoints.length !== 1) return;
+  
+      const [source] = sourceEndpoints;
+      const [target] = targetEndpoints;
+      const bothChannels = source instanceof Channel && target instanceof Channel;
+      const bothProperties = source instanceof Property && target instanceof Property;
+      if (!bothChannels && !bothProperties) return;
+      const existing = source.getConnections()
+        .map(({ connection }) => connection)
+        .filter((connection) => !connection.isSoftDeleted()
+          && (connection.connectable1 === target || connection.connectable2 === target));
+      if (existing.some((connection) => connection.isActive())) return;
+      if (existing.length) {
+        existing[0].restoreExecutionConnection(source);
+        return existing[0];
+      }
+      if (this.getConnections().length >= ModelImportGuard.maxConnections) {
+        throw new Error('Workspace connection limit exceeded.');
+      }
+      return this.connectConnectables(source, target, { ephemeral: true, animateCreation: true });
+    }
+  
+    disconnectForExecution(component, channelName, targetComponentName) {
+      if (!this.items.includes(component) || component.isSoftDeleted()) return;
+      const channel = component.getChannel(channelName);
+      if (!channel || channel.deletable.isDeleted()) return;
+  
+      const connections = new Set(channel.getConnections()
+        .map(({ connection }) => connection)
+        .filter((connection) => {
+          if (!connection.isActive()) return false;
+          const target = connection.connectable1 === channel ? connection.connectable2 : connection.connectable1;
+          return targetComponentName === undefined || target.parent?.name === targetComponentName;
+        }));
+      connections.forEach((connection) => connection.disconnectForExecution(channel));
+      this.unselectItems(connections);
     }
   
     selectItem(item) {
@@ -687,6 +747,58 @@
       this.getComponents().forEach((c) => {
         c.stopTimers()
       });
+    }
+  
+    clearExecutionChanges() {
+      const peers = this.items.filter((item) => item.ephemeral && Workspace.isModelItem(item));
+      const peerIds = new Set(peers.map((item) => item.id));
+      const connections = this.getConnections();
+      const ephemeralConnections = new Set(connections.filter((connection) => (
+        connection.ephemeral || connection.connectable1.ephemeral || connection.connectable2.ephemeral
+      )));
+      this.unselectItems(new Set([...ephemeralConnections, ...peers]));
+      ephemeralConnections.forEach((connection) => this.deleteItem(connection));
+      connections.filter((connection) => !ephemeralConnections.has(connection)).forEach((connection) => {
+        connection.restoreExecutionConnection();
+      });
+  
+      this.getComponents().filter((component) => !component.ephemeral).forEach((component) => {
+        component.getChannels().filter((channel) => channel.ephemeral).forEach((channel) => {
+          component.deleteConnectable(channel);
+        });
+      });
+  
+      if (!peers.length) return;
+      this.getControlPanels().forEach((panel) => {
+        const entries = panel.getEntries();
+        const retained = entries.filter((entry) => !peerIds.has(entry.componentId));
+        if (retained.length !== entries.length) panel.setEntries(retained);
+      });
+      peers.forEach((model) => {
+        if (model instanceof Component) {
+          model.stopTimers();
+          model.getConnectables().forEach((connectable) => model.deleteConnectable(connectable));
+        }
+        if (!(model instanceof Container)) return;
+        const parent = Workspace.getPersistentParent(model);
+        model.getChildren().filter((child) => !child.ephemeral).forEach((child) => {
+          if (parent) parent.addChild(child);
+          else model.removeChild(child);
+        });
+      });
+      // Detach all copied descendants before deleting containers, which delete nested containers themselves.
+      peers.forEach((model) => model.getParent()?.removeChild(model));
+      peers.forEach((model) => this.deleteItem(model));
+    }
+  
+    unselectItems(items) {
+      items.forEach((item) => {
+        if (item.selected) item.unselect();
+      });
+      const selectedItems = this.selectedItems.filter((item) => !items.has(item));
+      if (selectedItems.length === this.selectedItems.length) return;
+      this.selectedItems = selectedItems;
+      this.fireSelectionChanged();
     }
   
     pauseExecution() {
@@ -1410,6 +1522,7 @@
           this.deletable = new SoftDeletable(this.observable);
           this.connectable1 = connectable1;
           this.connectable2 = connectable2;
+          this.executionDisconnectedFrom = null;
           this.packetActivityActive = false;
           this.packetActivityTransitCount = 0;
           this.packetActivityTimeoutId = null;
@@ -1419,7 +1532,7 @@
       }
   
       #send1To2(value) {
-          if (this.deletable.isDeleted()) return;
+          if (!this.isActive()) return;
           this.markPacketTransitStart();
           const packet = new Packet(value, this, '1to2');
           this.observable.fireFieldListener('send1To2',
@@ -1430,13 +1543,14 @@
       }
   
       deliver1To2(packet) {
+          if (this.executionDisconnectedFrom) return;
           this.observable.fireFieldListener('deliver1To2');
           this.connectable2.setValue(packet.payload, this);
           this.markPacketDelivered(this.connectable2);
       }
   
       #send2To1(value) {
-          if (this.deletable.isDeleted()) return;
+          if (!this.isActive()) return;
           this.markPacketTransitStart();
           const packet = new Packet(value, this, '2to1');
           this.observable.fireFieldListener('send2To1',
@@ -1447,6 +1561,7 @@
       }
   
       deliver2To1(packet) {
+          if (this.executionDisconnectedFrom) return;
           this.observable.fireFieldListener('deliver2To1');
           this.connectable1.setValue(packet.payload, this);
           this.markPacketDelivered(this.connectable1);
@@ -1469,6 +1584,23 @@
   
       isSoftDeleted() {
           return this.deletable.isDeleted();
+      }
+  
+      isActive() {
+          return !this.isSoftDeleted() && !this.executionDisconnectedFrom;
+      }
+  
+      disconnectForExecution(source) {
+          if (!this.isActive()) return;
+          this.executionDisconnectedFrom = source;
+          this.resetPacketActivity();
+          this.observable.fireFieldListener('executiondisconnected', source);
+      }
+  
+      restoreExecutionConnection(source = null) {
+          if (!this.executionDisconnectedFrom) return;
+          this.executionDisconnectedFrom = null;
+          this.observable.fireFieldListener('executionreconnected', source);
       }
   
       select() {
@@ -2084,6 +2216,10 @@
           })));
       }
   
+      static isUnsafeKey(key) {
+          return ['__proto__', 'prototype', 'constructor', 'toString', 'valueOf', 'toJSON', 'toLocaleString'].includes(key);
+      }
+  
       static encodeValue(value, limits = this.defaultLimits) {
           let nodes = 0;
           let chars = 0;
@@ -2106,7 +2242,7 @@
               const keys = Object.keys(item);
               if (keys.length > 4096) throw new Error('Runtime message is too complex.');
               for (const key of keys) {
-                  if (['__proto__', 'prototype', 'constructor', 'toString', 'valueOf', 'toJSON', 'toLocaleString'].includes(key)) {
+                  if (this.isUnsafeKey(key)) {
                       throw new Error('Unsafe key in runtime message.');
                   }
                   chars += key.length;
@@ -2134,6 +2270,11 @@
           if (!command || typeof command !== 'object' || Array.isArray(command)) throw new Error('Invalid component command.');
           const schemas = {
               send: ['channel', 'value'],
+              'add-channel': ['channel'],
+              'add-peer': ['name', 'args'],
+              connect: ['sourceConnectable', 'targetComponent', 'targetConnectable'],
+              'remove-connection': ['channel', 'targetComponent'],
+              'remove-connections': ['channel'],
               'send-targeted': ['sourceChannel', 'targetComponent', 'targetChannel', 'value'],
               set: ['property', 'value'],
               trigger: ['trigger'],
@@ -2151,6 +2292,12 @@
           }
           for (const key of fields) {
               if (key === 'value') continue;
+              if (key === 'args') {
+                  if (!command.args || typeof command.args !== 'object' || Array.isArray(command.args)) {
+                      throw new Error('Peer arguments must be a JSON object.');
+                  }
+                  continue;
+              }
               if (key === 'intervalms') {
                   if (!['number', 'string'].includes(typeof command[key])) throw new Error('Invalid timer interval.');
                   const interval = Number(command[key]);
@@ -2160,6 +2307,9 @@
                   continue;
               }
               if (typeof command[key] !== 'string' || command[key].length > 1024) throw new Error('Invalid component command name.');
+          }
+          if (command.command === 'add-channel' && (!command.channel.trim() || this.isUnsafeKey(command.channel))) {
+              throw new Error('Invalid new channel name.');
           }
           return command;
       }
@@ -3133,10 +3283,11 @@
       return connectable;
     }
   
-    addChannel(name, id = null) {
+    addChannel(name, id = null, { ephemeral = false } = {}) {
       const connectable = new Channel(name, this.allocateConnectableId(id), this.logger, this)
+      connectable.ephemeral = ephemeral;
       this.connectables.push(connectable);
-      this.bindCodeSectionEntry('channels', connectable);
+      if (!ephemeral) this.bindCodeSectionEntry('channels', connectable);
       this.observable.fireFieldListener('channel', connectable);
       return connectable;
     }
@@ -3170,6 +3321,10 @@
   
     getChannels() {
       return this.connectables.filter(c => c instanceof Channel);
+    }
+  
+    getDeclaredChannels() {
+      return this.getChannels().filter((channel) => !channel.ephemeral);
     }
   
     getChannel(name) {
@@ -3537,7 +3692,7 @@
       const triggerBody = extractions.find((entry) => entry.name === 'onTrigger')?.body?.trim() ?? '';
       const timerBody = extractions.find((entry) => entry.name === 'onTimer')?.body?.trim() ?? '';
   
-      this.getChannels().forEach((channel) => {
+      this.getDeclaredChannels().forEach((channel) => {
         sections.channels[channel.name] = channelBody;
       });
       this.getProperties().forEach((property) => {
@@ -3714,7 +3869,7 @@
           'onChannelAccept',
           ['channelName', 'value'],
           'channelName',
-          this.getChannels().map((channel) => channel.name),
+          this.getDeclaredChannels().map((channel) => channel.name),
           'channels',
         ),
         this.buildScopedHandler(
@@ -4257,8 +4412,8 @@
       this.group.add(this.rightSocket);
   
       this.hitRect.on('mousedown', (evt) => {
+        if ((evt.evt.button ?? 0) !== 0) return;
         evt.cancelBubble = true;
-        this.konvaWorkspace.setCursor('grabbing');
         this.konvaWorkspace.startConnector(this);
       });
   
@@ -4427,6 +4582,7 @@
       );
   
       konvaConnections.forEach((konvaConnection) => {
+        if (konvaConnection?.isRetracted?.()) return;
         const side = konvaConnection?.getSideForConnectable(this);
         if (side) visibleSides.add(side);
       });
@@ -6178,14 +6334,7 @@
         minChildSize.height,
       );
   
-      this.rect.width(nextWidth);
-      this.rectHeader.width(nextWidth);
-      this.rect.height(nextHeight);
-  
-      const newInternalWidth = this.internalWidth(nextWidth);
-      this.headerText.width(this.getHeaderTextWidth(newInternalWidth));
-      this.expandButton.setLocation(this.buttonX(newInternalWidth), this.buttonY());
-      this.dragTag.updateposition();
+      this.applyCanvasSize({ width: nextWidth, height: nextHeight });
     }
   
     resizeToFitChildren() {
@@ -6202,11 +6351,15 @@
         minChildSize.height,
       );
   
-      this.rect.width(nextWidth);
-      this.rectHeader.width(nextWidth);
-      this.rect.height(nextHeight);
+      this.applyCanvasSize({ width: nextWidth, height: nextHeight });
+    }
   
-      const newInternalWidth = this.internalWidth(nextWidth);
+    applyCanvasSize({ width, height }) {
+      this.rect.width(width);
+      this.rectHeader.width(width);
+      this.rect.height(height);
+  
+      const newInternalWidth = this.internalWidth(width);
       this.headerText.width(this.getHeaderTextWidth(newInternalWidth));
       this.expandButton.setLocation(this.buttonX(newInternalWidth), this.buttonY());
       this.dragTag.updateposition();
@@ -6237,7 +6390,7 @@
       return {xChild: xChild, yChild: yChild};
     }
   
-    getMinSizeForChildren() {
+    getMinSizeForChildren({ includeHidden = false, getBounds = (child) => this.getChildBounds(child) } = {}) {
       const containerPosition = this.getCanvasPosition();
       const inset = this.containerStyles.childInset();
       const childKonvaElements = this.konvaWorkspace.getContainerChildrenUI(this);
@@ -6245,9 +6398,9 @@
       let minHeight = 0;
   
       childKonvaElements.forEach((childKonvaComponent) => {
-        if (childKonvaComponent.isHidden?.() === true) return;
-        const childRect = childKonvaComponent.getBodyBounds?.()
-          ?? childKonvaComponent.getKonvaElement().getClientRect();
+        if (!includeHidden && childKonvaComponent.isHidden?.() === true) return;
+        const childRect = getBounds(childKonvaComponent);
+        if (!childRect) return;
         const requiredWidth =
           childRect.x + childRect.width - containerPosition.x + inset;
         const requiredHeight =
@@ -6315,7 +6468,7 @@
       container.observable.addFieldListener('selectAsChild', () => { this.selectContainerAsChild() });
       container.observable.addFieldListener('unselect', () => { this.unselectContainer() });
       container.observable.addFieldListener('name', (value) => { this.setHeaderText(value) });
-      container.observable.addFieldListener('expanded', () => { this.toggleContainerState() });
+      container.observable.addFieldListener('expanded', (expanded) => { this.toggleContainerState(expanded) });
       container.observable.addFieldListener('activity', (value) => { this.setPacketActivity(value) });
       container.observable.addFieldListener('promotedconnectables', () => {
         if (!this.isExpanded) {
@@ -6441,7 +6594,8 @@
       this.konvaContainerExpanded.resizeToFitChildren();
     }
   
-    toggleContainerState() {
+    toggleContainerState(expanded = !this.isExpanded) {
+      if (expanded === this.isExpanded) return;
       if (this.isExpanded) {
         this.isExpanded = false;
         this.collapseContainer();
@@ -6452,6 +6606,7 @@
     }
   
     collapseContainer() {
+      this.konvaWorkspace.peerReveals?.delete(this.container);
       this.konvaContainerExpanded.hide();
       this.konvaContainerCollapsed.unhide();
       this.collapseChildren();
@@ -6459,11 +6614,13 @@
     }
   
     expandContainer() {
-      const ancestorSizeSnapshot = this.konvaWorkspace.captureAncestorSizes(this);
-      const preExpandRect = this.getKonvaElement().getClientRect();
+      const temporary = this.konvaWorkspace.peerReveals?.has(this.container);
+      const ancestorSizeSnapshot = temporary ? null : this.konvaWorkspace.captureAncestorSizes(this);
+      const preExpandRect = temporary ? null : this.getKonvaElement().getClientRect();
       this.konvaContainerExpanded.unhide();
       this.konvaContainerCollapsed.hide();
       this.expandChildren();
+      if (temporary) return;
       this.konvaContainerExpanded.resizeToFitChildren();
       this.konvaWorkspace.ensureAncestorsFit(this);
       this.expandAncestorSizeMemo = this.konvaWorkspace.buildAncestorSizeMemo(this, ancestorSizeSnapshot);
@@ -6589,9 +6746,9 @@
       };
     }
   
-    getBodyBounds() {
+    getBodyBounds(expanded = this.getIsExpanded()) {
       const position = this.getCanvasPosition();
-      const activeContainer = this.getIsExpanded()
+      const activeContainer = expanded
         ? this.konvaContainerExpanded
         : this.konvaContainerCollapsed;
       return {
@@ -6711,6 +6868,7 @@
           this.timerHandles = new Map();
           this.generatedAliases = new Map();
           this._componentName = typeof metadata?.componentName === 'string' ? metadata.componentName : '';
+          this._args = metadata?.args ?? {};
           this._triggerNamesList = Array.from(this.triggers);
           this._timerNamesList = Array.from(this.timers);
           const timerIntervals = metadata?.timerIntervals instanceof Map
@@ -6736,6 +6894,10 @@
               {
                   name: 'name',
                   getValue: () => this._componentName,
+              },
+              {
+                  name: 'args',
+                  getValue: () => this._args,
               },
               {
                   name: 'propertyNames',
@@ -6836,6 +6998,24 @@
       sendValue(name, value) {
           //console.log('workerContext sendValue ' + value);
           postMessage({ command: 'send', channel: name, value: value });
+      }
+  
+      addChannel(name) {
+          if (typeof name !== 'string' || !name.trim() || name.length > 1024) {
+              throw new TypeError('Expected a non-empty channel name of at most 1024 characters.');
+          }
+          if (!this.channels.has(name)) {
+              postMessage({ command: 'add-channel', channel: name });
+              this.channels.add(name);
+              this.registerGeneratedAlias(name, 'channel');
+              this.installAliases(this);
+              this.installAliases(globalThis);
+          }
+          return this.getChannelHandle(name);
+      }
+  
+      AddPeer(name, args = {}) {
+          postMessage({ command: 'add-peer', name, args });
       }
   
       sendTargetedValue(sourceChannel, targetComponent, targetChannel, value) {
@@ -7019,6 +7199,7 @@
               const camelCaseName = NameAliasHelper.toCamelCaseIdentifier(name);
               const handle = {};
               this.defineHandleMetadata(handle, name, camelCaseName, 'property');
+              this.installConnectMethod(handle, name);
               this.defineHandleProperty(handle, 'value', {
                   get: () => this.getValue(name),
                   set: (value) => this.setValue(name, value),
@@ -7108,7 +7289,14 @@
               NameAliasHelper.toCamelCaseIdentifier(name),
               'channel',
           );
+          this.installConnectMethod(handle, name);
           this.defineHandleProperty(handle, 'send', (value) => this.sendValue(name, value));
+          this.defineHandleProperty(handle, 'removeConnection', (targetComponentName) => {
+              postMessage({ command: 'remove-connection', channel: name, targetComponent: targetComponentName });
+          });
+          this.defineHandleProperty(handle, 'removeConnections', () => {
+              postMessage({ command: 'remove-connections', channel: name });
+          });
           const targets = this.channelTargets.get(name) ?? [];
           const componentHandles = new Map();
           const componentTargets = new Map();
@@ -7167,6 +7355,17 @@
           });
   
           return handle;
+      }
+  
+      installConnectMethod(handle, name) {
+          this.defineHandleProperty(handle, 'connect', (targetComponentName, targetConnectableName) => {
+              postMessage({
+                  command: 'connect',
+                  sourceConnectable: name,
+                  targetComponent: targetComponentName,
+                  targetConnectable: targetConnectableName,
+              });
+          });
       }
   
       defineHandleMetadata(scope, rawName, camelCaseName = '', kind = '') {
@@ -7467,6 +7666,7 @@
           this.hasStarted = false;
           this.pendingCommands = [];
           this.component = component;
+          this.workspace = options.workspace;
           this.logger = logger;
           this.runtimeLimits = RuntimeMessageProtocol.normalizeLimits(options.limits);
           this.runtimeBudget = options.budget;
@@ -7478,9 +7678,14 @@
                   this.executeOutboundCommand(e.data);
                   return;
               }
-              if (this.hasStarted !== true) {
+              if (!this.webWorker.isTerminated && (!this.hasStarted
+                  || ['add-channel', 'add-peer', 'connect', 'remove-connection', 'remove-connections'].includes(e.data.command))) {
                   if (this.pendingCommands.length >= this.runtimeLimits.maxPendingMessages) {
-                      this.handleRuntimeError({ message: 'Component startup command queue limit exceeded.' });
+                      this.handleRuntimeError({
+                          message: this.hasStarted
+                              ? 'Component paused command queue limit exceeded.'
+                              : 'Component startup command queue limit exceeded.',
+                      });
                       return;
                   }
                   this.pendingCommands.push(e.data);
@@ -7495,12 +7700,8 @@
               };
           }
   
-          component.getChannels().forEach((c) => {
-              c.observable.addFieldListener('accept', (newValue) => {
-                  if (this.isRunning)
-                      this.webWorker.postMessage({ cat: 'channel', name: c.name, value: newValue });
-              }, this.listenerKey);
-          });
+          component.getChannels().forEach((channel) => this.listenToChannel(channel));
+          component.observable.addFieldListener('channel', (channel) => this.listenToChannel(channel), this.listenerKey);
   
           component.getProperties().forEach((p) => {
               p.observable.addFieldListener('value', (newValue) => {
@@ -7528,8 +7729,17 @@
   
       }
   
+      listenToChannel(channel) {
+          channel.observable.addFieldListener('accept', (value) => {
+              if (this.isRunning) {
+                  this.webWorker.postMessage({ cat: 'channel', name: channel.name, value });
+              }
+          }, this.listenerKey);
+          channel.observable.addFieldListener('delete', () => channel.detachListener(this.listenerKey), this.listenerKey);
+      }
+  
       executeOutboundCommand(commandData) {
-          const cmd = new OutboundCommand(this.component, commandData, this.logger, this.runtimeLimits);
+          const cmd = new OutboundCommand(this.component, commandData, this.logger, this.runtimeLimits, this.workspace);
           cmd.execute();
       }
   
@@ -7588,7 +7798,8 @@
           const triggerNamesList = this.buildTriggerNamesList(component);
           const timerNamesList = this.buildTimerNamesList(component);
           const timerIntervalsMap = this.buildTimerIntervalsMap(component);
-          const definition = `const ctx = Context.create(properties, channels, channelTargets, { componentName: ${JSON.stringify(component.name)}, triggerNames, timerNames, timerIntervals });`;
+          const argsJson = JSON.stringify(component.executionArgs ?? {});
+          const definition = `const ctx = Context.create(properties, channels, channelTargets, { componentName: ${JSON.stringify(component.name)}, args: JSON.parse(${JSON.stringify(argsJson)}), triggerNames, timerNames, timerIntervals });`;
           const commandHandler = `onmessage = (e) => { const cmd = new WorkerCommand(e.data.cat, e.data.name, e.data.value); cmd.execute(); }`;
           return `${nameAliasHelperClass}\n\n${commandClass}\n\n${contextClass}\n\n${propertiesMap}\n\n${channelsList}\n\n${channelTargetsMap}\n\n${triggerNamesList}\n\n${timerNamesList}\n\n${timerIntervalsMap}\n\n${definition}\n\n${commandHandler}`;
       }
@@ -7644,16 +7855,18 @@
       start() {
           if (this.webWorker?.isTerminated) return;
           this.isRunning = true;
-          if (this.hasStarted === true || !this.pendingCommands.length) {
-              this.hasStarted = true;
-              return;
-          }
           this.hasStarted = true;
-          const pendingCommands = this.pendingCommands.slice();
+          if (!this.pendingCommands.length) return;
+          const pendingCommands = this.pendingCommands;
           this.pendingCommands = [];
-          pendingCommands.forEach((commandData) => {
-              this.executeOutboundCommand(commandData);
-          });
+          try {
+              for (const commandData of pendingCommands) {
+                  this.executeOutboundCommand(commandData);
+                  if (!this.isRunning) break;
+              }
+          } catch (error) {
+              this.handleRuntimeError(error);
+          }
       }
   
       stop() {
@@ -7673,16 +7886,39 @@
   <script>
   class OutboundCommand {
   
-      constructor(component, command, logger, limits = RuntimeMessageProtocol.defaultLimits) {
+      constructor(component, command, logger, limits = RuntimeMessageProtocol.defaultLimits, workspace = null) {
           this.logger = logger;
           this.component = component;
           this.command = command;
           this.limits = limits;
+          this.workspace = workspace;
       }
   
       execute() {
           RuntimeMessageProtocol.encodeCommand(this.command, this.limits);
-          if (this.command.command === 'send') {
+          if (this.command.command === 'add-channel') {
+              const name = this.command.channel;
+              if (this.component.getChannel(name)) return;
+              if (this.component.getConnectables().length >= ModelImportGuard.maxComponentMembers) {
+                  throw new Error('Component input/output limit exceeded.');
+              }
+              this.component.addChannel(name, null, { ephemeral: true });
+          }
+  
+          else if (this.command.command === 'add-peer') {
+              this.workspace?.executionEnvironment.addPeer(this.component, this.command.name, this.command.args);
+          }
+  
+          else if (this.command.command === 'connect') {
+              const { sourceConnectable, targetComponent, targetConnectable } = this.command;
+              this.workspace?.connectForExecution(this.component, sourceConnectable, targetComponent, targetConnectable);
+          }
+  
+          else if (this.command.command === 'remove-connection' || this.command.command === 'remove-connections') {
+              this.workspace?.disconnectForExecution(this.component, this.command.channel, this.command.targetComponent);
+          }
+  
+          else if (this.command.command === 'send') {
               const channel = this.component.getChannel(this.command.channel);
               if (channel) {
                   channel.sendValue(this.command.value);
@@ -7699,6 +7935,7 @@
               }
   
               const targetConnection = channel.getConnections().find(({ connection }) => {
+                  if (!connection.isActive()) return false;
                   const targetConnectable = connection.getOppositeConnectable(channel);
                   return targetConnectable.parent?.name === this.command.targetComponent
                       && targetConnectable.name === this.command.targetChannel;
@@ -7802,6 +8039,7 @@
       static runStateRunning = 'running';
       static runStateStopped = 'stopped';
       static runStatePaused = 'paused';
+      static maxComponents = 128;
   
       componentWorkers = [];
   
@@ -7812,6 +8050,7 @@
           this.workspace = workspace;
           this.runState = ExecutionEnvironment.runStateStopped;
           this.componentStartState = new Map();
+          this.runtime = null;
       }
   
       setRunState(value) {
@@ -7826,20 +8065,22 @@
           if (this.runState === ExecutionEnvironment.runStatePaused) {
               this.setRunState(ExecutionEnvironment.runStateRunning);
               this.componentWorkers.forEach((w) => w.start());
+              this.processPeerRequests(this.runtime);
               return;
           }
           const components = this.workspace.getComponents();
-          if (components.length > 128) {
+          if (components.length > ExecutionEnvironment.maxComponents) {
               this.logger?.log?.('Simulation blocked: the isolated runtime supports at most 128 components.', { kind: 'error' });
               return false;
           }
           this.captureStartState();
           const limits = RuntimeMessageProtocol.normalizeLimits(this.workspace.appSettings?.getSettings?.()?.runtimeLimits);
           const budget = { since: Date.now(), messages: 0, chars: 0, logs: 0 };
+          this.runtime = { limits, budget, pendingPeers: [], placingPeer: false };
           this.setRunState(ExecutionEnvironment.runStateRunning);
           try {
               for (const component of components) {
-                  this.componentWorkers.push(new ComponentWorker(component, this.componentCodeLogger, { limits, budget }));
+                  this.componentWorkers.push(this.createWorker(component, this.runtime));
               }
               this.componentWorkers.forEach((w) => w.start());
               return true;
@@ -7852,9 +8093,71 @@
   
       stop() {
           this.setRunState(ExecutionEnvironment.runStateStopped);
+          this.runtime = null;
+          const view = this.workspace.projectController?.konvaWorkspace;
+          view?.finishPeerPlacement?.();
           this.componentWorkers.forEach((w) => w.stop());
           this.componentWorkers = []
+          this.workspace.clearExecutionChanges?.();
+          view?.restorePeerLayout?.();
           this.restoreStartState();
+      }
+  
+      createWorker(component, { limits, budget }) {
+          return new ComponentWorker(component, this.componentCodeLogger, {
+              limits,
+              budget,
+              workspace: this.workspace,
+          });
+      }
+  
+      addPeer(source, name, args) {
+          const run = this.runtime;
+          if (!run || !this.isRunning()) return;
+          if (run.pendingPeers.length >= run.limits.maxPendingMessages) {
+              throw new Error('Simulation peer placement queue limit exceeded.');
+          }
+          run.pendingPeers.push({ source, name, args });
+          this.processPeerRequests(run);
+      }
+  
+      async processPeerRequests(run) {
+          if (!run || run.placingPeer) return;
+          run.placingPeer = true;
+          try {
+              while (this.runtime === run && this.isRunning() && run.pendingPeers.length) {
+                  const { source, name, args } = run.pendingPeers.shift();
+                  const workers = [];
+                  try {
+                      if (!this.workspace.getComponents().includes(source) || source.isSoftDeleted()) continue;
+                      const { components, placement } = this.workspace.projectController.addPeer(source, name, args);
+                      await placement;
+                      if (this.runtime !== run) break;
+                      const activeComponents = new Set(this.workspace.getComponents());
+                      for (const component of components) {
+                          if (!activeComponents.has(component) || component.isSoftDeleted()) continue;
+                          workers.push(this.createWorker(component, run));
+                      }
+                      workers.forEach((worker) => {
+                          if (this.isRunning()) {
+                              worker.start();
+                              if (!worker.webWorker.isTerminated) worker.component.startTimers();
+                          }
+                      });
+                      this.componentWorkers.push(...workers);
+                  } catch (error) {
+                      workers.forEach((worker) => worker.stop());
+                      this.componentCodeLogger?.log?.(`Could not add peer "${name}": ${error.message}`, {
+                          kind: 'error',
+                          sourceId: source.id,
+                          sourceLabel: source.name,
+                          sourceType: 'component',
+                      });
+                  }
+              }
+          } finally {
+              run.placingPeer = false;
+          }
       }
   
       pause() {
@@ -7903,6 +8206,9 @@
     konvaComponents = new Map();
     konvaConnections = new Map();
     konvaConnectables = new Map();
+    peerGrowth = new Map();
+    peerReveals = new Set();
+    peerOffsets = new Map();
     dragGroupKonvaComponents = new Set();
     draggingConnections = [];
     isGroupDragging = false;
@@ -7941,8 +8247,9 @@
       workspace.observable.addFieldListener("addContainer", (container) => {
         this.addContainer(container);
       });
-      workspace.observable.addFieldListener("addConnection", (component) => {
-        this.addConnection(component);
+      workspace.observable.addFieldListener("addConnection", (connection) => {
+        const view = this.addConnection(connection);
+        if (connection.animateCreation) view?.animateCreation(this.connectionLayer);
       });
       workspace.executionEnvironment.observable.addFieldListener("runstate", (runState) => {
         if (runState === ExecutionEnvironment.runStateStopped) {
@@ -8906,12 +9213,231 @@
   
     getModelPosition(model) {
       const konvaComponent = this.getKonvaComponent(model);
-      return konvaComponent?.getCanvasPosition();
+      return konvaComponent?.getCanvasPosition?.();
+    }
+  
+    getPersistentModelPosition(model) {
+      const position = this.peerPlacement?.targetPositions?.get(model) ?? this.getModelPosition(model);
+      const offset = this.peerOffsets?.get(model);
+      if (!position || !offset) return position;
+      return {
+        x: Math.abs(position.x - offset.to.x) < 1e-6 ? offset.from.x : position.x,
+        y: Math.abs(position.y - offset.to.y) < 1e-6 ? offset.from.y : position.y,
+      };
     }
   
     getModelSize(model) {
       const konvaComponent = this.getKonvaComponent(model);
-      return konvaComponent?.getCanvasSize?.();
+      const size = konvaComponent?.getCanvasSize?.();
+      const targetSize = this.peerPlacement?.targetSizes.get(model);
+      return targetSize ? { ...size, expanded: targetSize } : size;
+    }
+  
+    getPersistentContainerExpanded(model) {
+      return model.expanded && !this.peerReveals.has(model);
+    }
+  
+    getPersistentModelSize(model) {
+      const size = this.getModelSize(model);
+      const growth = this.peerGrowth.get(model);
+      if (!growth || !size?.expanded) return size;
+  
+      const container = this.getKonvaComponent(model).konvaContainerExpanded;
+      const parentPosition = this.getModelPosition(model);
+      const savedParentPosition = this.getPersistentModelPosition(model);
+      const minimum = container.getMinSizeForChildren({
+        includeHidden: true,
+        getBounds: (child) => {
+          if (child.model.ephemeral || child.model.isSoftDeleted?.()) return null;
+          const isContainer = child.model instanceof Container;
+          const expanded = isContainer && this.getPersistentContainerExpanded(child.model);
+          const bounds = isContainer ? child.getBodyBounds(expanded) : container.getChildBounds(child);
+          const position = this.getModelPosition(child.model) ?? bounds;
+          const savedPosition = this.getPersistentModelPosition(child.model) ?? position;
+          return {
+            ...bounds,
+            ...(expanded ? this.getPersistentModelSize(child.model)?.expanded : {}),
+            x: bounds.x + (savedPosition.x - position.x) - (savedParentPosition.x - parentPosition.x),
+            y: bounds.y + (savedPosition.y - position.y) - (savedParentPosition.y - parentPosition.y),
+          };
+        },
+      });
+      const expanded = { ...size.expanded };
+      for (const axis of ["width", "height"]) {
+        if (expanded[axis] === growth.to[axis]) {
+          expanded[axis] = Math.min(expanded[axis], Math.max(growth.from[axis], minimum[axis]));
+        }
+      }
+      return { ...size, expanded };
+    }
+  
+    restorePeerLayout() {
+      const revealed = [...this.peerReveals].sort((a, b) => this.getContainerDepth(b) - this.getContainerDepth(a));
+      for (const model of revealed) {
+        if (model.expanded && this.konvaComponents.has(model)) model.collapse();
+      }
+      this.peerReveals.clear();
+  
+      const positions = new Map();
+      for (const model of this.peerOffsets.keys()) {
+        if (this.konvaComponents.has(model)) positions.set(model, this.getPersistentModelPosition(model));
+      }
+      this.peerOffsets.clear();
+      this.applyPeerPositions(positions);
+  
+      const sizes = new Map();
+      for (const model of this.peerGrowth.keys()) {
+        if (this.konvaComponents.has(model)) sizes.set(model, this.getPersistentModelSize(model).expanded);
+      }
+      this.peerGrowth.clear();
+      sizes.forEach((size, model) => {
+        this.getKonvaComponent(model).konvaContainerExpanded.applyCanvasSize(size);
+      });
+      if (sizes.size || positions.size) {
+        [this.groupLayer, this.componentLayer, this.connectionLayer].forEach((layer) => layer?.batchDraw());
+      }
+    }
+  
+    static findPeerPosition(peerBounds, sourceBounds, area, occupied, gap = 24) {
+      const { width, height } = peerBounds;
+      const anchorX = sourceBounds.x + sourceBounds.width + gap;
+      const anchorY = sourceBounds.y;
+      const minX = area?.x ?? anchorX;
+      const minY = area?.y ?? anchorY;
+      const maxX = area ? area.x + area.width - width : Infinity;
+      const maxY = area ? area.y + area.height - height : Infinity;
+      const sorted = occupied.slice().sort((a, b) => a.x - b.x);
+      const rows = new Set([minY, Math.max(minY, Math.min(anchorY, maxY))]);
+      sorted.forEach((rect) => rows.add(rect.y + rect.height + gap));
+  
+      let best = null;
+      let bestDistance = Infinity;
+      for (const y of rows) {
+        if (y < minY || y > maxY) continue;
+        const considerGap = (left, right) => {
+          const lastX = Math.min(maxX, right - width);
+          if (left > lastX) return;
+          const x = Math.max(left, Math.min(anchorX, lastX));
+          const distance = Math.hypot(x - anchorX, y - anchorY);
+          if (distance < bestDistance) {
+            best = { x, y };
+            bestDistance = distance;
+          }
+        };
+        let left = minX;
+        for (const rect of sorted) {
+          if (y + height + gap <= rect.y || y >= rect.y + rect.height + gap) continue;
+          considerGap(left, rect.x - gap);
+          left = Math.max(left, rect.x + rect.width + gap);
+          if (left > maxX) break;
+        }
+        considerGap(left, Infinity);
+      }
+      if (best) return best;
+  
+      const rightEdge = Math.max(minX, ...occupied.map((rect) => rect.x + rect.width + gap));
+      const bottomEdge = Math.max(minY, ...occupied.map((rect) => rect.y + rect.height + gap));
+      const right = { x: rightEdge, y: minY };
+      const below = { x: minX, y: bottomEdge };
+      const growth = (position) => Math.max(0, position.x - maxX) + Math.max(0, position.y - maxY);
+      return growth(right) < growth(below) ? right : below;
+    }
+  
+    placePeer(source, peer, models, connections) {
+      const ancestors = this.getModelAncestorContainers(source);
+      const previousBounds = new Map(ancestors.map((model) => [model, this.getModelBounds(model)]));
+      for (const model of ancestors) {
+        if (model.expanded) continue;
+        this.peerReveals.add(model);
+        model.expand();
+      }
+      ancestors.reverse();
+      const [parent] = ancestors;
+      const [peerView, parentView] = [this.getKonvaComponent(peer), this.getKonvaComponent(parent)];
+      const area = parentView?.getChildLayoutBounds();
+      const siblings = parent?.getChildren() ?? this.workspace.items.filter((model) => !model.getParent?.());
+      const occupied = siblings
+        .filter((model) => model !== peer && Workspace.isModelItem(model) && !model.isSoftDeleted?.())
+        .map((model) => this.getModelBounds(model))
+        .filter(Boolean);
+      const position = KonvaWorkspace.findPeerPosition(this.getModelBounds(peer), this.getModelBounds(source), area, occupied);
+      const growth = ancestors.map((model) => {
+        const container = this.getKonvaComponent(model).konvaContainerExpanded;
+        return { model, container, from: container.getCanvasSize() };
+      });
+  
+      this.restoreModelPosition(peer, position);
+      parent?.addChild(peer);
+      const shifts = new Map();
+      this.ensureAncestorsFit(peerView, { previousBounds, shifts });
+      this.syncContainerLayerOrder();
+      const changed = growth.filter((entry) => {
+        entry.to = entry.container.getCanvasSize();
+        return entry.from.width !== entry.to.width || entry.from.height !== entry.to.height;
+      });
+      const views = [
+        ...models.map((model) => this.getKonvaComponent(model)),
+        ...connections.map((connection) => this.konvaConnections.get(connection)),
+      ].filter(Boolean);
+      return this.animatePeerPlacement(changed, views, shifts);
+    }
+  
+    animatePeerPlacement(growth, views, shifts = new Map()) {
+      const resizeMs = 220;
+      const fadeMs = 180;
+      const delay = (index) => Math.min(index, 8) * 55;
+      const fadeStart = growth.length ? delay(growth.length - 1) + resizeMs : shifts.size ? resizeMs : 0;
+      const ease = (fraction) => 1 - (1 - Math.max(0, Math.min(fraction, 1))) ** 3;
+      const elements = views.map((view) => view.getKonvaElement());
+      const layers = [this.groupLayer, this.componentLayer, this.connectionLayer];
+      const draw = (elapsed) => {
+        const moveProgress = ease(elapsed / resizeMs);
+        this.applyPeerPositions(new Map([...shifts].map(([model, { from, to }]) => [model, {
+          x: from.x + (to.x - from.x) * moveProgress,
+          y: from.y + (to.y - from.y) * moveProgress,
+        }])));
+        growth.forEach(({ container, from, to }, index) => {
+          const fraction = ease((elapsed - delay(index)) / resizeMs);
+          container.applyCanvasSize({
+            width: from.width + (to.width - from.width) * fraction,
+            height: from.height + (to.height - from.height) * fraction,
+          });
+        });
+        const opacity = ease((elapsed - fadeStart) / fadeMs);
+        elements.forEach((element) => element.opacity(opacity));
+      };
+  
+      return new Promise((resolve) => {
+        let elapsed = 0;
+        const duration = fadeStart + fadeMs;
+        const animation = new Konva.Animation((frame) => {
+          if (this.workspace.getRunState() === ExecutionEnvironment.runStatePaused) return false;
+          elapsed += frame?.timeDiff ?? 0;
+          if (elapsed < duration) {
+            draw(elapsed);
+          } else {
+            this.finishPeerPlacement();
+          }
+        }, layers);
+        this.peerPlacement = {
+          targetSizes: new Map(growth.map(({ model, to }) => [model, to])),
+          targetPositions: new Map([...shifts].map(([model, { to }]) => [model, to])),
+          finish: () => {
+            animation.stop();
+            draw(duration);
+            layers.forEach((layer) => layer.batchDraw());
+            resolve();
+          },
+        };
+        draw(0);
+        animation.start();
+      });
+    }
+  
+    finishPeerPlacement() {
+      const placement = this.peerPlacement;
+      this.peerPlacement = null;
+      placement?.finish();
     }
   
     getModelBounds(model) {
@@ -9138,7 +9664,7 @@
         KonvaContainerStyles.instance,
         this.logger,
       );
-      this.konvaComponents.set(component, konvaComponent);
+      this.registerModelView(component, konvaComponent);
       this.componentLayer.add(konvaComponent.getKonvaElement());
     }
   
@@ -9152,7 +9678,7 @@
         KonvaContainerStyles.instance,
         this.logger,
       );
-      this.konvaComponents.set(textItem, konvaTextItem);
+      this.registerModelView(textItem, konvaTextItem);
       this.componentLayer.add(konvaTextItem.getKonvaElement());
     }
   
@@ -9166,11 +9692,20 @@
         KonvaContainerStyles.instance,
         this.logger,
       );
-      this.konvaComponents.set(container, konvaContainer);
+      this.registerModelView(container, konvaContainer);
   
       const element = konvaContainer.getKonvaElement();
       this.groupLayer.add(element);
       this.syncContainerLayerOrder();
+    }
+  
+    registerModelView(model, view) {
+      this.konvaComponents.set(model, view);
+      model.observable.addFieldListener("delete", () => {
+        this.konvaComponents.delete(model);
+        this.dragGroupKonvaComponents.delete(view);
+        view.getKonvaConnectables().forEach((port) => this.unregisterKonvaConnectable(port.connectable, port));
+      });
     }
   
     getContainerDepth(model) {
@@ -9358,7 +9893,7 @@
       }
       if (!konvaConnectable1 || !konvaConnectable2) return;
   
-      this.addConnectionExplicit(
+      return this.addConnectionExplicit(
         connection,
         konvaConnectable1,
         konvaConnectable2,
@@ -9381,6 +9916,7 @@
       this.connectionLayer.add(konvaConnectorElement);
       konvaConnectable1.updateSocketVisibility();
       konvaConnectable2.updateSocketVisibility();
+      return konvaConnection;
     }
   
     deleteConnectionView(connection) {
@@ -9482,15 +10018,133 @@
       });
     }
   
-    ensureAncestorsFit(konvaComponent) {
+    ensureAncestorsFit(konvaComponent, { previousBounds, shifts } = {}) {
+      const temporary = konvaComponent?.model?.ephemeral;
       let parentModel = konvaComponent?.model?.getParent?.();
       while (parentModel) {
         const parentUI = this.konvaComponents.get(parentModel);
         if (parentUI instanceof KonvaContainerController) {
+          const trackGrowth = temporary && !parentModel.ephemeral;
+          const container = parentUI.konvaContainerExpanded;
+          const from = trackGrowth ? container.getCanvasSize() : null;
+          const bounds = temporary ? previousBounds?.get(parentModel) ?? parentUI.getBodyBounds() : null;
           parentUI.ensureFitsChildren();
+          if (from) {
+            this.recordPeerGrowth(parentModel, from, container.getCanvasSize());
+          }
+          if (bounds) this.makeRoomForExpandedPeer(parentModel, bounds, shifts);
         }
         parentModel = parentModel.getParent?.();
       }
+    }
+  
+    makeRoomForExpandedPeer(model, before, shifts) {
+      const after = this.getModelBounds(model);
+      if (after.width <= before.width && after.height <= before.height) return;
+      const siblings = model.getParent()?.getChildren() ?? this.workspace.items.filter((item) => !item.getParent?.());
+      const entries = siblings
+        .filter((item) => item !== model && Workspace.isModelItem(item) && !item.isSoftDeleted?.())
+        .map((item) => ({ model: item, bounds: this.getModelBounds(item) }))
+        .filter(({ bounds }) => bounds);
+  
+      for (const { model: sibling, bounds, position } of KonvaWorkspace.planPeerExpansion(before, after, entries)) {
+        const dx = position.x - bounds.x;
+        const dy = position.y - bounds.y;
+        const positions = new Map();
+        const moved = sibling instanceof Container ? [sibling, ...sibling.getDescendants()] : [sibling];
+        for (const item of moved) {
+          const from = this.getModelPosition(item);
+          if (!from) continue;
+          const to = { x: from.x + dx, y: from.y + dy };
+          positions.set(item, to);
+          if (shifts) shifts.set(item, { from: shifts.get(item)?.from ?? from, to });
+          if (item.ephemeral) continue;
+          const prior = this.peerOffsets.get(item);
+          this.peerOffsets.set(item, {
+            from: {
+              x: prior && Math.abs(prior.to.x - from.x) < 1e-6 ? prior.from.x : from.x,
+              y: prior && Math.abs(prior.to.y - from.y) < 1e-6 ? prior.from.y : from.y,
+            },
+            to,
+          });
+        }
+        this.applyPeerPositions(positions);
+      }
+    }
+  
+    static planPeerExpansion(before, after, siblings, gap = 24) {
+      const overlaps = (a, b, spacing) => (
+        a.x + a.width + spacing > b.x && b.x + b.width + spacing > a.x
+        && a.y + a.height + spacing > b.y && b.y + b.height + spacing > a.y
+      );
+      const blocked = new Set(siblings.filter(({ bounds }) => (
+        (overlaps(after, bounds, gap) && !overlaps(before, bounds, gap))
+        || (overlaps(after, bounds, 0) && !overlaps(before, bounds, 0))
+      )));
+      if (!blocked.size) return [];
+  
+      const plan = (axis, dimension, crossAxis, crossDimension) => {
+        const end = (rect) => rect[axis] + rect[dimension];
+        const separated = (rect, key, size) => (
+          rect[key] + rect[size] <= before[key] || before[key] + before[size] <= rect[key]
+        );
+        const placed = [];
+        const moves = [];
+        let totalDistance = 0;
+        let changedDirection = 0;
+        const ordered = siblings.slice().sort((a, b) => a.bounds[axis] - b.bounds[axis]);
+        for (const entry of ordered) {
+          const { bounds } = entry;
+          const position = { ...bounds };
+          if (blocked.has(entry) || moves.some((move) => overlaps(position, move.position, gap))) {
+            const obstacles = [after, ...placed].sort((a, b) => end(a) - end(b));
+            for (const obstacle of obstacles) {
+              if (overlaps(position, obstacle, gap)) position[axis] = end(obstacle) + gap;
+            }
+            if (position[axis] !== bounds[axis]) {
+              moves.push({ ...entry, position });
+              totalDistance += position[axis] - bounds[axis];
+              if (blocked.has(entry) && !separated(bounds, axis, dimension) && separated(bounds, crossAxis, crossDimension)) {
+                changedDirection++;
+              }
+            }
+          }
+          placed.push(position);
+        }
+        return { moves, totalDistance, changedDirection };
+      };
+      const right = plan("x", "width", "y", "height");
+      const down = plan("y", "height", "x", "width");
+      return right.changedDirection < down.changedDirection
+        || (right.changedDirection === down.changedDirection && right.totalDistance < down.totalDistance)
+        ? right.moves : down.moves;
+    }
+  
+    applyPeerPositions(positions) {
+      const moved = [];
+      for (const [model, position] of positions) {
+        const view = this.getKonvaComponent(model);
+        const current = view?.getCanvasPosition?.();
+        if (!current || (position.x === current.x && position.y === current.y)) continue;
+        // Positions already include shifts to a container's descendants.
+        view.offsetCanvasPosition(position.x - current.x, position.y - current.y);
+        moved.push(view);
+      }
+      if (moved.length) {
+        this.getKonvaConnectionsForComponents(moved).forEach((connection) => connection.updateLineControlPoints());
+      }
+    }
+  
+    recordPeerGrowth(model, from, to) {
+      if (from.width === to.width && from.height === to.height) return;
+      const prior = this.peerGrowth.get(model);
+      this.peerGrowth.set(model, {
+        from: {
+          width: prior?.to.width === from.width ? prior.from.width : from.width,
+          height: prior?.to.height === from.height ? prior.from.height : from.height,
+        },
+        to,
+      });
     }
   
     translateContainerDescendants(konvaContainer, dx, dy) {
@@ -10009,7 +10663,9 @@
     // ------------- Create Connector Handling
   
     startConnector(konvaConnectable) {
+      this.draggingConnector?.finish();
       this.clearConnectableHighlights();
+      this.setCursor('grabbing');
       const konvaConnector = new KonvaConnectionMoving(konvaConnectable, this);
       this.primaryLayer.add(konvaConnector.getKonvaElement());
       this.draggingConnector = konvaConnector;
@@ -10020,6 +10676,31 @@
         konvaConnectable1.connectable,
         konvaConnectable2.connectable,
       );
+    }
+  
+    connectToNewComponent(sourceKonvaConnectable, position, sourceSide) {
+      const source = sourceKonvaConnectable.connectable;
+      const owner = source.parent;
+      if (
+        !this.workspace.getComponents().includes(owner) || owner.isSoftDeleted() ||
+        !owner.getConnectables().includes(source)
+      ) return;
+  
+      this.setNextSpawnPosition(position);
+      const component = this.workspace.addNewComponent(null, { sourceConnectable: source });
+      const [target] = component.getConnectables();
+      const targetView = this.getKonvaConnectable(target);
+      const targetSocketPositions = targetView.getSocketPositions();
+      const targetSocket = sourceSide === 'right'
+        ? targetSocketPositions.leftSocket
+        : targetSocketPositions.rightSocket;
+      const componentPosition = this.getModelPosition(component);
+      this.setModelPosition(component, {
+        x: componentPosition.x + position.x - targetSocket.x,
+        y: componentPosition.y + position.y - targetSocket.y,
+      });
+      this.connect(sourceKonvaConnectable, targetView);
+      this.workspace.selectItem(component);
     }
   
     socketMouseOver(konvaComponent, konvaConnectable) {
@@ -10179,13 +10860,29 @@
           this.control2 = {};
           this.layer = konvaWorkspace.getPrimaryLayer();
           this.konvaPackets = new Set();
+          this.lineAnimation = null;
+          this.lineExtent = [0, 1];
   
-          this.connection.observable.addFieldListener('delete', () => { this.deleteConnection() }, this.listenerKey);
+          this.connection.observable.addFieldListener('delete', () => {
+              this.konvaWorkspace.deleteConnectionView(this.connection);
+          }, this.listenerKey);
           this.connection.observable.addFieldListener('select', () => { this.selectConnection() }, this.listenerKey);
           this.connection.observable.addFieldListener('softdelete', () => { this.softDeleteConnection() }, this.listenerKey);
           this.connection.observable.addFieldListener('softundelete', () => { this.softUndeleteConnection() }, this.listenerKey);
           this.connection.observable.addFieldListener('unselect', () => { this.unselectConnection() }, this.listenerKey);
           this.connection.observable.addFieldListener('activity', (value) => { this.setPacketActivity(value) }, this.listenerKey);
+          this.connection.observable.addFieldListener('executiondisconnected', (source) => {
+              this.clearPackets();
+              this.animateLine(this.lineExtent, this.getCollapsedLineExtent(source), this.group.getLayer());
+          }, this.listenerKey);
+          this.connection.observable.addFieldListener('executionreconnected', (source) => {
+              if (source) {
+                  this.animateLine(this.lineExtent, [0, 1], this.group.getLayer());
+                  this.refreshSocketVisibility();
+              } else {
+                  this.finishLineAnimation([0, 1]);
+              }
+          }, this.listenerKey);
           this.connection.observable.addFieldListener('send1To2', (value) => { this.sendPacket(value.packet, value.deliver, () => { return this.getPath1To2(); }) }, this.listenerKey);
           this.connection.observable.addFieldListener('send2To1', (value) => { this.sendPacket(value.packet, value.deliver, () => { return this.getPath2To1(); }) }, this.listenerKey);
           this.konvaWorkspace.workspace.observable.addFieldListener(
@@ -10200,6 +10897,7 @@
                   tension: 0
               }, ...this.konvaConnectable1.styles.unselectedLine
           });
+          this.lineDash = this.bezierLine.dash();
           this.updateLineControlPoints();
           this.group = new Konva.Group({
               groupModel: this
@@ -10219,6 +10917,10 @@
               }
           });
           this.group.add(this.bezierLine);
+          if (connection.executionDisconnectedFrom) {
+              this.lineExtent = this.getCollapsedLineExtent(connection.executionDisconnectedFrom);
+              this.updateLineExtent();
+          }
           if (this.isPacketActive) {
               this.applySocketActivityToConnectables(true);
           }
@@ -10227,7 +10929,71 @@
   
       get model() {
           return this.connection;
-        }
+      }
+  
+      animateCreation(layer) {
+          this.animateLine([0, 0], [0, 1], layer);
+      }
+  
+      getCollapsedLineExtent(source) {
+          return source === this.connection.connectable1 ? [0, 0] : [1, 1];
+      }
+  
+      animateLine(startExtent, endExtent, layer) {
+          this.lineAnimation?.stop();
+          this.lineExtent = startExtent;
+          this.linePathLength = this.getPath1To2().getLength();
+          const distance = Math.max(...startExtent.map((position, index) => Math.abs(endExtent[index] - position)));
+          if (!distance || this.linePathLength <= 0) {
+              this.finishLineAnimation(endExtent);
+              return;
+          }
+  
+          let elapsedMs = 0;
+          const animation = new Konva.Animation((frame) => {
+              const runState = this.runningFunc();
+              if (runState === ExecutionEnvironment.runStatePaused) return false;
+              elapsedMs += frame?.timeDiff ?? 0;
+              const progress = elapsedMs / (KonvaPacket.durationMs * distance);
+              if (progress >= 1 || runState === ExecutionEnvironment.runStateStopped) {
+                  this.finishLineAnimation(endExtent);
+                  return;
+              }
+              this.lineExtent = startExtent.map((position, index) => position + (endExtent[index] - position) * progress);
+              this.updateLineExtent();
+          }, layer);
+          this.lineAnimation = animation;
+          this.updateLineExtent();
+          animation.start();
+      }
+  
+      finishLineAnimation(extent) {
+          this.lineAnimation?.stop();
+          this.lineAnimation = null;
+          this.lineExtent = extent;
+          this.updateLineExtent();
+          this.refreshSocketVisibility();
+          this.group.getLayer()?.batchDraw?.();
+      }
+  
+      updateLineExtent() {
+          const [start, end] = this.lineExtent;
+          const visible = end > start;
+          const complete = start === 0 && end === 1;
+          this.bezierLine.visible(visible);
+          this.bezierLine.listening(complete && !this.lineAnimation);
+          if (complete) {
+              this.bezierLine.dash(this.lineDash);
+          } else if (visible) {
+              // One visible dash between the two extents, preceded by the hidden prefix.
+              const length = this.linePathLength;
+              this.bezierLine.dash([0, start * length, (end - start) * length, length + 1]);
+          }
+      }
+  
+      isRetracted() {
+          return Boolean(this.connection.executionDisconnectedFrom) && !this.lineAnimation;
+      }
   
       sendPacket(packet, callBack, packetPathFunc) {
   
@@ -10248,6 +11014,10 @@
           this.control2.x = controlX;
           this.control2.y = this.endY;
           this.bezierLine.points([this.startX, this.startY, this.control1.x, this.control1.y, this.control2.x, this.control2.y, this.endX, this.endY]);
+          if (this.lineAnimation) {
+              this.linePathLength = this.getPath1To2().getLength();
+              this.updateLineExtent();
+          }
           this.konvaConnectable1.updateSocketVisibility();
           this.konvaConnectable2.updateSocketVisibility();
           this.observable.fireFieldListener('moved');
@@ -10314,6 +11084,8 @@
       }
   
       deleteConnection() {
+          this.lineAnimation?.stop();
+          this.lineAnimation = null;
           if (this.isPacketActive) {
               this.applySocketActivityToConnectables(false);
           }
@@ -10451,6 +11223,7 @@
   <!-- inlined from ./lib/Konva/KonvaConnectionMoving.js -->
   <script>
   class KonvaConnectionMoving {
+      static createComponentDelayMs = 150;
   
       constructor(sourceKonvaConnectable, konvaWorkspace) {
   
@@ -10501,6 +11274,21 @@
               listening: false,
           });
   
+          this.createComponentMarker = new Konva.Group({ visible: false, listening: false });
+          this.createComponentMarker.add(new Konva.Circle({
+              radius: 11,
+              fill: '#0f766e',
+              stroke: '#fff',
+              strokeWidth: 1.5,
+          }));
+          this.createComponentMarker.add(new Konva.Line({
+              points: [-4, 0, 4, 0], stroke: '#fff', strokeWidth: 2, lineCap: 'round',
+          }));
+          this.createComponentMarker.add(new Konva.Line({
+              points: [0, -4, 0, 4], stroke: '#fff', strokeWidth: 2, lineCap: 'round',
+          }));
+          this.createComponentTimeout = null;
+  
           this.bezierLine = new Konva.Line({...{
               bezier: true,
               tension: 0,
@@ -10508,29 +11296,27 @@
             }, ...this.sourceKonvaConnectable.styles.draggingLine});
           this.updateLineControlPoints();
   
-          this.stage.on('mouseup.KonvaConnectionMoving', () => {
-              this.stage.off('.KonvaConnectionMoving');
-              const didPreviewChange = this.konvaWorkspace.clearConnectablePreviews(this.sourceKonvaConnectable);
-              this.konvaWorkspace.clearConnectableHighlights();
-              this.konvaWorkspace.stopConnector();
-              this.konvaWorkspace.defaultCursor();
-              this.group.destroy();
-              this.isDragging = false;
-              const didSourcePreviewChange = this.sourceKonvaConnectable.hideSocketPreview();
-              const didSnapPreviewChange = this.snapSocket?.snapConnectable.hideSocketPreview() === true;
+          this.stage.on('mouseup.KonvaConnectionMoving', (event) => {
+              if ((event.evt.button ?? 0) !== 0) return;
+              const target = this.snapSocket?.snapConnectable;
+              const position = this.getPointerPosition();
+              const markerPosition = this.createComponentMarker.position();
+              const shouldCreate = this.createComponentMarker.visible()
+                  && position.x === markerPosition.x && position.y === markerPosition.y
+                  && this.canCreateComponentAtPointer();
+              const sourceSide = this.getSourcePreviewSide();
+              this.finish();
   
-              if (!didPreviewChange && (didSourcePreviewChange || didSnapPreviewChange)) {
-                  this.stage.batchDraw();
-              }
-  
-              if (this.snapSocket) {
-                  this.konvaWorkspace.connect(this.sourceKonvaConnectable, this.snapSocket.snapConnectable);
-  
+              if (target) {
+                  this.konvaWorkspace.connect(this.sourceKonvaConnectable, target);
+              } else if (shouldCreate) {
+                  this.konvaWorkspace.connectToNewComponent(this.sourceKonvaConnectable, position, sourceSide);
               }
           });
   
           this.stage.on('mousemove.KonvaConnectionMoving', () => {
               if (this.isDragging) {
+                  this.scheduleCreateComponentMarker();
                   this.updateLineControlPoints();
                   this.layer.batchDraw();
                   this.socket1.position({
@@ -10543,12 +11329,16 @@
                       this.stage.batchDraw();
                   }
               }
-          })
+          });
+          this.stage.on('mouseleave.KonvaConnectionMoving', (event) => {
+              if (event.target === this.stage) this.finish();
+          });
   
           this.group = new Konva.Group();
           this.group.add(this.socket1);
           this.group.add(this.endSocket);
           this.group.add(this.bezierLine);
+          this.group.add(this.createComponentMarker);
           const didSourcePreviewChange = this.sourceKonvaConnectable.showSocketPreview(this.getSourcePreviewSide());
           const didPreviewChange = this.konvaWorkspace.updateConnectablePreviews(this);
           if (!didPreviewChange && didSourcePreviewChange) {
@@ -10557,7 +11347,52 @@
           //this.group.moveToTop();
       }
   
+      canCreateComponentAtPointer() {
+          if (this.konvaWorkspace.workspace.getRunState() === ExecutionEnvironment.runStateRunning) return false;
+          const pointer = this.stage.getPointerPosition();
+          if (!pointer) return false;
+          const target = this.stage.getIntersection(pointer) ?? this.stage;
+          return this.konvaWorkspace.isCanvasHit(target);
+      }
+  
+      scheduleCreateComponentMarker() {
+          this.clearCreateComponentMarker();
+          if (!this.canCreateComponentAtPointer()) return;
+  
+          this.createComponentTimeout = setTimeout(() => {
+              this.createComponentTimeout = null;
+              if (!this.canCreateComponentAtPointer()) return;
+              const scale = 1 / this.stage.scaleX();
+              this.createComponentMarker.position(this.getPointerPosition());
+              this.createComponentMarker.scale({ x: scale, y: scale });
+              this.createComponentMarker.visible(true);
+              this.layer.batchDraw();
+          }, KonvaConnectionMoving.createComponentDelayMs);
+      }
+  
+      clearCreateComponentMarker() {
+          clearTimeout(this.createComponentTimeout);
+          this.createComponentTimeout = null;
+          this.createComponentMarker.visible(false);
+      }
+  
+      finish() {
+          this.stage.off('.KonvaConnectionMoving');
+          this.clearCreateComponentMarker();
+          this.konvaWorkspace.clearConnectablePreviews(this.sourceKonvaConnectable);
+          this.konvaWorkspace.clearConnectableHighlights();
+          this.konvaWorkspace.stopConnector();
+          this.konvaWorkspace.defaultCursor();
+          this.group.destroy();
+          this.isDragging = false;
+          const didSourcePreviewChange = this.sourceKonvaConnectable.hideSocketPreview();
+          const didSnapPreviewChange = this.snapSocket?.snapConnectable.hideSocketPreview() === true;
+          if (didSourcePreviewChange || didSnapPreviewChange) this.stage.batchDraw();
+          this.layer.batchDraw();
+      }
+  
       snapTo(konvaConnectable) {
+          this.clearCreateComponentMarker();
           const socketPositions = konvaConnectable.getSocketPositions();
           const targetSide = this.getTargetPreviewSide(konvaConnectable);
           const targetSocket = targetSide === 'right'
@@ -10653,6 +11488,9 @@
   <script>
   class ModelImportGuard {
       static maxFileBytes = 8 * 1024 * 1024;
+      static maxComponentMembers = 256;
+      static maxWorkspaceItems = 2048;
+      static maxConnections = 8192;
   
       static parse(text) {
           if (typeof text !== 'string' || text.length > this.maxFileBytes) throw new Error('Model file exceeds the 8 MiB import limit.');
@@ -10701,7 +11539,7 @@
       }
   
       static validateWorkspace(snapshot) {
-          if (snapshot.items.length > 2048 || snapshot.connections.length > 8192) throw new Error('Model contains too many items or connections.');
+          if (snapshot.items.length > this.maxWorkspaceItems || snapshot.connections.length > this.maxConnections) throw new Error('Model contains too many items or connections.');
           const items = new Map();
           for (const item of snapshot.items) {
               if (!item || !Number.isSafeInteger(item.id) || item.id < 0 || items.has(item.id)) throw new Error('Invalid or duplicate model item id.');
@@ -10709,7 +11547,7 @@
               items.set(item.id, item);
               for (const key of ['connectables', 'triggers', 'timers']) {
                   const entries = item[key] ?? [];
-                  if (!Array.isArray(entries) || entries.length > 256) throw new Error('Too many component inputs or outputs.');
+                  if (!Array.isArray(entries) || entries.length > this.maxComponentMembers) throw new Error('Too many component inputs or outputs.');
                   for (const entry of entries) {
                       if (!entry || typeof entry.name !== 'string' || entry.name.length > 1024) throw new Error('Invalid component input or output name.');
                   }
@@ -10784,14 +11622,14 @@
       const allowedModelSet = includedModels ? new Set(includedModels) : null;
       const snapshotModels = this.workspace.items
         .filter((item) => Workspace.isModelItem(item))
-        .filter((item) => item.isSoftDeleted?.() !== true)
+        .filter((item) => !item.ephemeral && item.isSoftDeleted?.() !== true)
         .filter((item) => !allowedModelSet || allowedModelSet.has(item));
       const includedModelSet = new Set(snapshotModels);
       const includedComponentIds = new Set(snapshotModels
         .filter((item) => item instanceof Component)
         .map((item) => item.id));
       const originPosition = normalizeToRoot && rootModel
-        ? this.konvaWorkspace.getModelPosition(rootModel) ?? { x: 0, y: 0 }
+        ? this.getSavedPosition(rootModel)
         : { x: 0, y: 0 };
   
       const connectableLookup = new Map();
@@ -10807,7 +11645,7 @@
   
       const connections = this.workspace.items
         .filter((item) => item instanceof Connection)
-        .filter((connection) => connection.isSoftDeleted?.() !== true)
+        .filter((connection) => !connection.ephemeral && connection.isSoftDeleted?.() !== true)
         .filter((connection) => this.shouldIncludeConnection(connection, includedComponentIds))
         .map((connection) => ({
           connectable1: connectableLookup.get(connection.connectable1),
@@ -10885,8 +11723,8 @@
     }
   
     serializeContainer(container, includedModelSet = null, includedComponentIds = null, originPosition = { x: 0, y: 0 }) {
-      const parent = container.getParent?.();
-      const position = this.konvaWorkspace.getModelPosition(container) ?? { x: 0, y: 0 };
+      const parent = Workspace.getPersistentParent(container);
+      const position = this.getSavedPosition(container);
       return {
         id: container.id,
         type: 'container',
@@ -10894,7 +11732,7 @@
         parentId: includedModelSet && parent && !includedModelSet.has(parent)
           ? null
           : parent?.id ?? null,
-        expanded: container.expanded,
+        expanded: this.konvaWorkspace.getPersistentContainerExpanded?.(container) ?? container.expanded,
         manualPromotedProperties: container.getManualPromotedPropertyRefs()
           .filter((propertyRef) => !includedComponentIds || includedComponentIds.has(propertyRef.componentId))
           .filter((propertyRef) => {
@@ -10904,13 +11742,14 @@
               && property.parent?.isSoftDeleted?.() !== true;
           }),
         position: this.offsetPosition(position, originPosition, -1),
-        size: this.konvaWorkspace.getModelSize(container) ?? null,
+        size: (this.konvaWorkspace.getPersistentModelSize?.(container)
+          ?? this.konvaWorkspace.getModelSize(container)) ?? null,
       };
     }
   
     serializeComponent(component, connectableLookup, includedModelSet = null, originPosition = { x: 0, y: 0 }) {
       const connectables = component.getConnectables()
-        .filter((connectable) => connectable.isSoftDeleted?.() !== true);
+        .filter((connectable) => !connectable.ephemeral && connectable.isSoftDeleted?.() !== true);
       connectables.forEach((connectable, index) => {
         connectableLookup.set(connectable, {
           componentId: component.id,
@@ -10919,8 +11758,8 @@
         });
       });
   
-      const parent = component.getParent?.();
-      const position = this.konvaWorkspace.getModelPosition(component) ?? { x: 0, y: 0 };
+      const parent = Workspace.getPersistentParent(component);
+      const position = this.getSavedPosition(component);
       return {
         id: component.id,
         type: 'component',
@@ -10931,6 +11770,7 @@
         code: component.getCode(),
         codeMode: component.getCodeMode(),
         codeSections: component.getCodeSections(),
+        ...(component.executionArgs ? { executionArgs: component.executionArgs } : {}),
         position: this.offsetPosition(position, originPosition, -1),
         size: this.konvaWorkspace.getModelSize(component) ?? null,
         connectables: connectables.map((connectable) => ({
@@ -10955,8 +11795,8 @@
     }
   
     serializeTextItem(textItem, includedModelSet = null, originPosition = { x: 0, y: 0 }) {
-      const parent = textItem.getParent?.();
-      const position = this.konvaWorkspace.getModelPosition(textItem) ?? { x: 0, y: 0 };
+      const parent = Workspace.getPersistentParent(textItem);
+      const position = this.getSavedPosition(textItem);
       return {
         id: textItem.id,
         type: 'text',
@@ -10969,6 +11809,11 @@
         position: this.offsetPosition(position, originPosition, -1),
         size: this.konvaWorkspace.getModelSize(textItem) ?? null,
       };
+    }
+  
+    getSavedPosition(model) {
+      return this.konvaWorkspace.getPersistentModelPosition?.(model)
+        ?? this.konvaWorkspace.getModelPosition(model) ?? { x: 0, y: 0 };
     }
   
     shouldIncludeConnection(connection, includedComponentIds = null) {
@@ -11472,6 +12317,7 @@
         applyWindowLayout = true,
         includeControlPanels = true,
         positionOffset = null,
+        ephemeral = false,
       } = options;
       const normalizedOffset = this.normalizePosition(positionOffset);
   
@@ -11501,6 +12347,7 @@
         .filter((item) => item.type === 'container')
         .forEach((item) => {
           const container = new Container(item.name, allocateWorkspaceId(item.id), this.logger);
+          container.ephemeral = ephemeral;
           this.workspace.addContainer(container);
           modelByOriginalId.set(item.id, container);
         });
@@ -11509,6 +12356,10 @@
         .filter((item) => item.type === 'component')
         .forEach((item) => {
           const component = new Component(item.name, allocateWorkspaceId(item.id), this.logger);
+          component.ephemeral = ephemeral;
+          if (item.executionArgs && typeof item.executionArgs === 'object' && !Array.isArray(item.executionArgs)) {
+            component.executionArgs = item.executionArgs;
+          }
           item.connectables.forEach((connectable) => {
             const mappedConnectable = connectable.type === 'channel'
               ? component.addChannel(connectable.name, preserveIds ? connectable.id : null)
@@ -11554,6 +12405,7 @@
             item.text,
             item.format,
           );
+          textItem.ephemeral = ephemeral;
           this.workspace.addTextItem(textItem);
           modelByOriginalId.set(item.id, textItem);
         });
@@ -11607,7 +12459,7 @@
         const connectable1 = this.getImportedConnectable(connectableByOriginalKey, connection.connectable1);
         const connectable2 = this.getImportedConnectable(connectableByOriginalKey, connection.connectable2);
         if (!connectable1 || !connectable2) return;
-        this.workspace.connectConnectables(connectable1, connectable2);
+        this.workspace.connectConnectables(connectable1, connectable2, { ephemeral });
       });
   
       snapshot.items.forEach((item) => {
@@ -12532,6 +13384,7 @@
   
     constructor(workspace, konvaWorkspace, logger, appSettings = null) {
       this.workspace = workspace;
+      this.workspace.projectController = this;
       this.konvaWorkspace = konvaWorkspace;
       this.logger = logger;
       this.appSettings = appSettings ?? workspace?.appSettings ?? null;
@@ -12923,6 +13776,7 @@
       if (!Workspace.isModelItem(model)) {
         throw new Error('Only components, containers, or text items can be copied.');
       }
+      if (model.ephemeral) throw new Error('Simulation peers exist only for the current run.');
   
       const snapshot = this.workspacePersistence.buildLibrarySnapshot(model);
       snapshot.connections = [];
@@ -13143,6 +13997,7 @@
       if (!Workspace.isModelItem(model)) {
         throw new Error('Only components, containers, or text items can be saved to the library.');
       }
+      if (model.ephemeral) throw new Error('Simulation peers exist only for the current run.');
   
       const resolvedArgs = this.resolveLibraryCaptureArgs(libraryIdOrName, name);
       if (!Number.isInteger(resolvedArgs.libraryId)) {
@@ -13232,6 +14087,44 @@
   
     insertLibraryEntry(id) {
       return this.importLibraryEntry(id).libraryEntry;
+    }
+  
+    addPeer(source, name, args) {
+      const matches = this.project.getComponentLibrarySummaries().filter((entry) => (
+        entry.name === name && ['component', 'container'].includes(entry.rootType)
+      ));
+      if (matches.length !== 1) {
+        throw new Error(matches.length ? 'Library entry name is ambiguous.' : 'Library entry not found.');
+      }
+  
+      const entry = this.project.getLibraryEntry(matches[0].id);
+      const snapshot = this.workspacePersistence.migrateSnapshot(entry.snapshot);
+      const newComponentCount = snapshot.items.filter((item) => item.type === 'component').length;
+      if (this.workspace.getComponents().length + newComponentCount > ExecutionEnvironment.maxComponents) {
+        throw new Error('Simulation component limit exceeded.');
+      }
+      if (this.workspace.items.filter(Workspace.isModelItem).length + snapshot.items.length > ModelImportGuard.maxWorkspaceItems
+        || this.workspace.getConnections().length + snapshot.connections.length > ModelImportGuard.maxConnections) {
+        throw new Error('Workspace item or connection limit exceeded.');
+      }
+  
+      const previousCount = this.workspace.items.length;
+      try {
+        const { importedRootModels, importedModels } = this.workspacePersistence.appendCurrentSnapshot(snapshot, { ephemeral: true });
+        const [root] = importedRootModels;
+        if (importedRootModels.length !== 1 || !(root instanceof Component || root instanceof Container)) {
+          throw new Error('Library entry must contain one component or container at the root.');
+        }
+        const components = importedModels.filter((model) => model instanceof Component);
+        const argsJson = JSON.stringify(args);
+        components.forEach((component) => { component.executionArgs = JSON.parse(argsJson); });
+        const connections = this.workspace.items.slice(previousCount).filter((item) => item instanceof Connection);
+        const placement = this.konvaWorkspace.placePeer(source, root, importedModels, connections);
+        return { components, placement };
+      } catch (error) {
+        this.workspace.items.slice(previousCount).reverse().forEach((item) => this.workspace.deleteItem(item));
+        throw error;
+      }
     }
   
     copyLibraryItemToLibrary(entryId, targetLibraryId, options = {}) {
@@ -23810,6 +24703,10 @@
                       'Do not use if (ctx.isRunning) or ctx.isRunning === true: the handle itself is an object. Use ctx.getValue("isRunning") === true for a boolean-valued property. For a string-valued property use an explicit string comparison or parse it.',
                       'Use Number(ctx.getValue("Tank Level")) for arithmetic, String(...) for text, and JSON.parse(...) only for known JSON strings. Boolean("false") is true, so do not use it to parse boolean strings.',
                       'Send through a declared channel with ctx["Telemetry Out"].send(payload). Never assign to a channel handle. ctx.sendValue("Telemetry Out", payload) also works, but its name argument must be the exact raw channel name.',
+                      'ctx.addChannel("Telemetry Out") creates an unconnected channel for the current simulation run and returns its handle. If that exact name already exists, it returns its handle. New channels disappear on Stop or Restart and are excluded from model saves.',
+                      'ctx["Telemetry Out"].connect("Monitor", "Telemetry In") connects this channel to the named channel on Monitor for this run. Property handles also support connect(targetComponentName, targetConnectableName) to link two properties. Use exact target names. Stop and Restart remove script-created connections, and model saves omit them.',
+                      'ctx["Telemetry Out"].removeConnection("Monitor") disconnects this channel from the named component for the current run. Call ctx["Telemetry Out"].removeConnections() to disconnect all its links. Stop and Restart restore disconnected model links.',
+                      'ctx.AddPeer("LibraryItemName", { argument1: "hello" }) copies a uniquely named component or container from a project library into the calling component’s parent. Every copied component starts with its own ctx.args object. Stop and Restart remove the copies, and model saves omit them.',
                       'Targeted sends require a real connection. For a connected Remote Command channel, Vehicle Gateway component and Command In channel, use ctx["Remote Command"]["Vehicle Gateway"]["Command In"](payload). Do not invent routes from component names alone.',
                       'ctx.sendTargetedValue(sourceChannel, targetComponent, targetChannel, payload) accepts exact raw names and uses existing connections only. A target handle .send(payload) is available only when exactly one route exists to that target component.',
                       'Use ctx.trigger("Start Cycle") to fire a declared trigger. Use ctx.setTimerInterval("Sample Tick", 1000) to change a declared timer. Timer writes must be between 10 and 2147483647 milliseconds.',
@@ -29225,6 +30122,7 @@
               argsLabel: 'Arguments: {args}',
               runsOnce: 'Runs once at worker startup.',
               completionsTitle: 'ctx completions',
+              resizeCompletions: 'Resize completions pane',
               footerNote: 'Type ctx. for completions. Tab/Enter accept suggestions; otherwise Tab indents, Shift+Tab outdents, and Enter keeps indentation.',
           }),
           de: Object.freeze({
@@ -29246,6 +30144,7 @@
               argsLabel: 'Argumente: {args}',
               runsOnce: 'Wird beim Start des Workers einmal ausgefuehrt.',
               completionsTitle: 'ctx-Vervollstaendigungen',
+              resizeCompletions: 'Groesse der Vervollstaendigungen aendern',
               footerNote: 'Tippe ctx. fuer Vervollstaendigungen. Tab/Enter uebernehmen Vorschlaege; sonst rueckt Tab ein, Shift+Tab rueckt aus und Enter behaelt die Einrueckung bei.',
           }),
       });
@@ -29269,6 +30168,7 @@
           this.selectedEntryId = 'shared';
           this.filterQuery = '';
           this.editorCompletions = [];
+          this.editorCompletionsHeight = 172;
           this.selectedEditorCompletionIndex = -1;
           this.editorCompletionRequest = null;
           this.panel = new Panel(x, y, panelHelper, {
@@ -29775,6 +30675,21 @@
                   matchPrefixes: ['ctx.name'],
               },
               {
+                  label: 'ctx.args',
+                  insertText: 'ctx.args',
+                  meta: 'Object',
+                  detail: 'Arguments supplied when this component was copied from the library.',
+                  matchPrefixes: ['ctx.args'],
+              },
+              {
+                  label: 'ctx.AddPeer(name, args)',
+                  insertText: 'ctx.AddPeer()',
+                  cursorOffset: 'ctx.AddPeer('.length,
+                  meta: 'Method',
+                  detail: 'Copy a library entry beside this component for the current run and pass optional arguments to it.',
+                  matchPrefixes: ['ctx.AddPeer'],
+              },
+              {
                   label: 'ctx.log(value)',
                   insertText: 'ctx.log()',
                   cursorOffset: 'ctx.log('.length,
@@ -29813,6 +30728,14 @@
                   meta: 'Method',
                   detail: 'Check whether this component exposes a property on ctx.',
                   matchPrefixes: ['ctx.hasProperty'],
+              },
+              {
+                  label: 'ctx.addChannel(name)',
+                  insertText: 'ctx.addChannel()',
+                  cursorOffset: 'ctx.addChannel('.length,
+                  meta: 'Method',
+                  detail: 'Create a channel for this run or return an existing channel handle.',
+                  matchPrefixes: ['ctx.addChannel'],
               },
               {
                   label: 'ctx.hasChannel(name)',
@@ -30004,6 +30927,7 @@
   
               baseNameVariants.forEach((nameVariant) => {
                   const pathSegments = ['ctx', nameVariant];
+                  const baseExpression = CodePanel.createContextExpression(pathSegments);
                   const priority = CodePanel.getActiveEntryCompletionPriority(pathSegments, activeEntry);
                   const detail = nameVariant === alias.rawName
                       ? baseDetail
@@ -30037,6 +30961,22 @@
                           {
                               priority,
                               matchPrefixes: [`ctx.${nameVariant}.value`],
+                          },
+                      ));
+                  }
+  
+                  if (alias.isProperty || alias.isChannel) {
+                      const expression = `${baseExpression}.connect`;
+                      pushItem(CodePanel.buildContextCompletionItem(
+                          pathSegments,
+                          'Method',
+                          'Connect this channel or property to a matching member for this simulation run.',
+                          {
+                              label: `${expression}(targetComponentName, targetConnectableName)`,
+                              insertText: `${expression}()`,
+                              cursorOffset: expression.length + 1,
+                              priority,
+                              matchPrefixes: [`ctx.${nameVariant}.connect`],
                           },
                       ));
                   }
@@ -30100,7 +31040,6 @@
   
                   if (!alias.isChannel) return;
   
-                  const baseExpression = CodePanel.createContextExpression(pathSegments);
                   const sendSnippet = CodePanel.createCompletionSnippet(`${baseExpression}.send`, '', 'value');
                   pushItem(CodePanel.buildContextCompletionItem(
                       pathSegments,
@@ -30114,6 +31053,25 @@
                           matchPrefixes: [`ctx.${nameVariant}.send`],
                       },
                   ));
+  
+                  [
+                      ['removeConnection', 'targetComponentName', 'Disconnect this channel from a named component for this run.'],
+                      ['removeConnections', '', 'Disconnect every link from this channel for this run.'],
+                  ].forEach(([method, args, detail]) => {
+                      const expression = `${baseExpression}.${method}`;
+                      pushItem(CodePanel.buildContextCompletionItem(
+                          pathSegments,
+                          'Method',
+                          detail,
+                          {
+                              label: `${expression}(${args})`,
+                              insertText: `${expression}()`,
+                              cursorOffset: expression.length + 1,
+                              priority,
+                              matchPrefixes: [`ctx.${nameVariant}.${method}`],
+                          },
+                      ));
+                  });
   
                   const componentTargets = new Map();
                   alias.routes.forEach((route) => {
@@ -30264,7 +31222,7 @@
                   getValue: () => component.getSharedCode(),
                   setValue: (value) => component.setSharedCode(value),
               },
-              ...this.buildScopedEntries(component.getChannels(), 'channels', 'Channel', ['channelName', 'value']),
+              ...this.buildScopedEntries(component.getDeclaredChannels(), 'channels', 'Channel', ['channelName', 'value']),
               ...this.buildScopedEntries(component.getProperties(), 'properties', 'Property', ['propertyName', 'value']),
               ...this.buildScopedEntries(component.getTriggers(), 'triggers', 'Trigger', ['triggerName']),
               ...this.buildScopedEntries(component.getTimers(), 'timers', 'Timer', ['timerName']),
@@ -30384,9 +31342,14 @@
       renderEditorCompletions(activeEntry = null) {
           if (!this.editorCompletionsElement || !this.editorCompletionsList) return;
   
-          this.editorCompletionsElement.style.display = this.editorCompletions.length ? 'flex' : 'none';
+          const show = this.editorCompletions.length > 0;
+          const wasHidden = this.editorCompletionsElement.hidden;
+          this.editorPanes.classList.toggle('has-completions', show);
+          this.editorCompletionsElement.hidden = !show;
+          this.editorCompletionDivider.hidden = !show;
           this.editorCompletionsList.replaceChildren();
-          if (!this.editorCompletions.length) return;
+          if (!show) return;
+          if (wasHidden) this.updateCompletionDividerValue();
   
           let activeButton = null;
           this.editorCompletions.forEach((item, index) => {
@@ -30630,6 +31593,54 @@
           }
       }
   
+      updateCompletionDividerValue() {
+          const available = this.editorPanes.clientHeight;
+          const percent = available ? Math.round(100 * this.editorCompletionsElement.offsetHeight / available) : 0;
+          this.editorCompletionDivider.setAttribute('aria-valuenow', String(percent));
+      }
+  
+      createCompletionDivider(panes, completions) {
+          const divider = this.panelHelper.createElement('div', 'dp-code-completion-divider');
+          divider.tabIndex = 0;
+          divider.hidden = true;
+          divider.setAttribute('role', 'separator');
+          divider.setAttribute('aria-orientation', 'horizontal');
+          divider.setAttribute('aria-controls', completions.id);
+          divider.setAttribute('aria-label', this.t('resizeCompletions'));
+          const resize = (height) => {
+              this.editorCompletionsHeight = Math.max(0, height);
+              panes.style.setProperty('--dp-code-completions-height', `${this.editorCompletionsHeight}px`);
+              this.updateCompletionDividerValue();
+          };
+          let drag = null;
+          divider.addEventListener('pointerdown', (event) => {
+              if (event.button !== 0 || drag) return;
+              event.preventDefault();
+              drag = {
+                  id: event.pointerId,
+                  y: event.clientY,
+                  height: completions.offsetHeight,
+                  scale: Panel.getUiScale(),
+              };
+              divider.setPointerCapture(event.pointerId);
+          });
+          divider.addEventListener('pointermove', (event) => {
+              if (event.pointerId === drag?.id) {
+                  resize(drag.height + (drag.y - event.clientY) / drag.scale);
+              }
+          });
+          divider.addEventListener('lostpointercapture', (event) => {
+              if (event.pointerId === drag?.id) drag = null;
+          });
+          divider.addEventListener('keydown', (event) => {
+              if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+              event.preventDefault();
+              resize(completions.offsetHeight + (event.key === 'ArrowUp' ? 16 : -16));
+          });
+          panes.style.setProperty('--dp-code-completions-height', `${this.editorCompletionsHeight}px`);
+          return divider;
+      }
+  
       renderComponentEditor() {
           if (!this.selectedComponent) {
               this.renderEmptyState(this.t('emptySelectComponent'));
@@ -30729,20 +31740,26 @@
           editor.addEventListener('scroll', () => {
               this.syncEditorScroll();
           });
-          editor.addEventListener('blur', () => {
-              window.setTimeout(() => {
-                  if (document.activeElement !== this.editor) {
-                      this.closeEditorCompletions();
-                  }
-              }, 0);
-          });
-  
+          const panes = this.panelHelper.createElement('div', 'dp-code-panes');
           const completions = this.panelHelper.createElement('div', 'dp-code-completions');
+          completions.hidden = true;
+          completions.id = 'workspace-code-completions';
           const completionsTitle = this.panelHelper.createElement('div', 'dp-code-completions-title');
           const completionsList = this.panelHelper.createElement('div', 'dp-code-completions-list');
           completionsTitle.innerText = this.t('completionsTitle');
           completions.appendChild(completionsTitle);
           completions.appendChild(completionsList);
+          const divider = this.createCompletionDivider(panes, completions);
+          const dismissOnBlur = () => {
+              window.setTimeout(() => {
+                  if (this.editor === editor && !panes.contains(document.activeElement)) {
+                      this.closeEditorCompletions();
+                  }
+              }, 0);
+          };
+          editor.addEventListener('blur', dismissOnBlur);
+          divider.addEventListener('blur', dismissOnBlur);
+          completions.addEventListener('focusout', dismissOnBlur);
   
           const footer = this.panelHelper.createElement('div', 'dp-code-footer');
           const footerNote = this.panelHelper.createElement('div', 'dp-code-footer-note');
@@ -30752,8 +31769,10 @@
           footer.appendChild(footerStatus);
   
           editorShell.appendChild(header);
-          editorShell.appendChild(editorFrame);
-          editorShell.appendChild(completions);
+          panes.appendChild(editorFrame);
+          panes.appendChild(divider);
+          panes.appendChild(completions);
+          editorShell.appendChild(panes);
           editorShell.appendChild(footer);
   
           shell.appendChild(sidebar);
@@ -30764,6 +31783,8 @@
           this.editorHighlight = highlight;
           this.editorLineNumbers = lineNumbers;
           this.entryList = list;
+          this.editorPanes = panes;
+          this.editorCompletionDivider = divider;
           this.editorCompletionsElement = completions;
           this.editorCompletionsList = completionsList;
           this.editorCursorStatus = footerStatus;
@@ -30804,6 +31825,8 @@
           this.editorHighlight = null;
           this.editorLineNumbers = null;
           this.entryList = null;
+          this.editorPanes = null;
+          this.editorCompletionDivider = null;
           this.editorCompletionsElement = null;
           this.editorCompletionsList = null;
           this.closeEditorCompletions();
@@ -36829,11 +37852,48 @@
 
     .dp-code-shell {
       display: grid;
-      grid-template-rows: auto minmax(0, 1fr) auto auto;
+      grid-template-rows: auto minmax(0, 1fr) auto;
       flex: 1 1 auto;
       gap: 10px;
       min-height: 0;
       overflow: hidden;
+    }
+
+    .dp-code-panes {
+      display: grid;
+      grid-template-rows: minmax(0, 1fr);
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .dp-code-panes.has-completions {
+      grid-template-rows: minmax(0, 1fr) 12px clamp(min(64px, 30%), var(--dp-code-completions-height), min(80%, calc(100% - 76px)));
+    }
+
+    .dp-code-completion-divider {
+      display: grid;
+      place-items: center;
+      cursor: row-resize;
+      touch-action: none;
+      user-select: none;
+    }
+
+    .dp-code-completion-divider::before {
+      content: '';
+      width: 36px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--panel-muted);
+    }
+
+    .dp-code-completion-divider:hover::before,
+    .dp-code-completion-divider:focus-visible::before {
+      background: var(--panel-text);
+    }
+
+    .dp-code-completion-divider[hidden],
+    .dp-code-completions[hidden] {
+      display: none;
     }
 
     .dp-log-window {
@@ -37187,7 +38247,6 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
-      max-height: 172px;
       overflow: hidden;
       border: 1px solid var(--panel-card-border);
       border-radius: 16px;
@@ -37203,7 +38262,6 @@
       letter-spacing: 0.08em;
       text-transform: uppercase;
       color: var(--panel-muted);
-      margin-bottom: 8px;
     }
 
     .dp-code-completions-list {
@@ -37211,11 +38269,12 @@
       flex-direction: column;
       gap: 8px;
       overflow-y: auto;
-      max-height: 136px;
+      min-height: 0;
       padding-right: 4px;
     }
 
     .dp-code-completion {
+      flex: 0 0 auto;
       border: 1px solid var(--panel-card-border);
       border-radius: 14px;
       background: var(--panel-light-bg);
@@ -37243,9 +38302,7 @@
       min-width: 0;
       font: 12px/1.45 "IBM Plex Mono", "SFMono-Regular", monospace;
       color: var(--panel-text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      overflow-wrap: anywhere;
     }
 
     .dp-code-completion-meta {
@@ -37872,7 +38929,7 @@
       }
     }
   </style>
-  <meta name="jigbox-build-version" content="11">
+  <meta name="jigbox-build-version" content="12">
 </head>
 
 <body>
