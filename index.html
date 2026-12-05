@@ -2271,7 +2271,7 @@
           const schemas = {
               send: ['channel', 'value'],
               'add-channel': ['channel'],
-              'add-peer': ['name', 'args'],
+              'add-peer': ['entryId', 'itemId', 'args'],
               connect: ['sourceConnectable', 'targetComponent', 'targetConnectable'],
               'remove-connection': ['channel', 'targetComponent'],
               'remove-connections': ['channel'],
@@ -2292,6 +2292,12 @@
           }
           for (const key of fields) {
               if (key === 'value') continue;
+              if (key === 'entryId' || key === 'itemId') {
+                  if (!Number.isSafeInteger(command[key]) || command[key] < (key === 'entryId' ? 1 : 0)) {
+                      throw new Error('Invalid library item reference.');
+                  }
+                  continue;
+              }
               if (key === 'args') {
                   if (!command.args || typeof command.args !== 'object' || Array.isArray(command.args)) {
                       throw new Error('Peer arguments must be a JSON object.');
@@ -5129,8 +5135,8 @@
     unhide() {
       this.#hidden = false;
       if (!this.component.isSoftDeleted()) {
-        this.getKonvaConnectables().forEach(kc => kc.unhide());
         this.group.show();
+        this.getKonvaConnectables().forEach(kc => kc.unhide());
       }
     }
   
@@ -5857,6 +5863,19 @@
       this.konvaConnectables = [];
     }
   
+    syncConnectables(connectables) {
+      const previous = new Map(this.konvaConnectables.map((view) => [view.connectable, view]));
+      const next = new Set(connectables);
+      for (const [port, view] of previous) {
+        if (next.has(port)) continue;
+        this.konvaWorkspace.unregisterKonvaConnectable(port, view);
+        view.deleteConnectable();
+      }
+  
+      this.konvaConnectables = connectables.map((port) => previous.get(port) ?? this.addConnectable(port));
+      this.dealWithConnectableChange();
+    }
+  
     addConnectables(connectables) {
       connectables.forEach((c) => {
         this.appendConnectable(c);
@@ -6337,9 +6356,9 @@
       this.applyCanvasSize({ width: nextWidth, height: nextHeight });
     }
   
-    resizeToFitChildren() {
+    resizeToFitChildren(options) {
       const intrinsicMinSize = this.getIntrinsicMinSize();
-      const minChildSize = this.getMinSizeForChildren();
+      const minChildSize = this.getMinSizeForChildren(options);
       const nextWidth = Math.max(
         this.rect.width(),
         intrinsicMinSize.width,
@@ -6606,7 +6625,6 @@
     }
   
     collapseContainer() {
-      this.konvaWorkspace.peerReveals?.delete(this.container);
       this.konvaContainerExpanded.hide();
       this.konvaContainerCollapsed.unhide();
       this.collapseChildren();
@@ -6614,81 +6632,77 @@
     }
   
     expandContainer() {
-      const temporary = this.konvaWorkspace.peerReveals?.has(this.container);
-      const ancestorSizeSnapshot = temporary ? null : this.konvaWorkspace.captureAncestorSizes(this);
-      const preExpandRect = temporary ? null : this.getKonvaElement().getClientRect();
+      const ancestorSizeSnapshot = this.konvaWorkspace.captureAncestorSizes(this);
+      const preExpandRect = this.getKonvaElement().getClientRect();
       this.konvaContainerExpanded.unhide();
       this.konvaContainerCollapsed.hide();
       this.expandChildren();
-      if (temporary) return;
       this.konvaContainerExpanded.resizeToFitChildren();
+  
+      // Fit the persistent layout first when the closed container grew to hold peers.
+      const expanded = this.konvaContainerExpanded;
+      const peerSize = this.konvaWorkspace.peerGrowth?.has(this.container) ? expanded.getCanvasSize() : null;
+      if (peerSize) expanded.applyCanvasSize(this.konvaWorkspace.getPersistentModelSize(this.container).expanded);
       this.konvaWorkspace.ensureAncestorsFit(this);
       this.expandAncestorSizeMemo = this.konvaWorkspace.buildAncestorSizeMemo(this, ancestorSizeSnapshot);
       this.captureExpansionDisplacement(preExpandRect);
+      if (peerSize) {
+        const persistentBounds = this.getBodyBounds();
+        expanded.applyCanvasSize(peerSize);
+        this.konvaWorkspace.makeRoomForExpandedPeer(this.container, persistentBounds);
+        this.konvaWorkspace.ensureAncestorsFit(this, { temporary: true });
+      }
     }
   
-    isHidden() {
-      return this.konvaContainerExpanded.isHidden() && this.konvaContainerCollapsed.isHidden();
-    }
-  
-    //This is still pretty nasty
     collapseChildren() {
-      const allChildComponents = this.container.getDescendants();
-      // Get all connectables
-      let connectables = [];
-      const outWardConnections = new Map();
-      this.konvaContainerCollapsed.clearConnectables();
-      allChildComponents.forEach(c => {
-        if(c.isSoftDeleted()) return;
-        this.konvaWorkspace.getKonvaComponent(c).hide();
-        if (c instanceof Component) connectables = [...connectables, ...c.getConnectables()];
-      });
+      for (const child of this.container.getDescendants()) {
+        if (!child.isSoftDeleted()) this.konvaWorkspace.getKonvaComponent(child)?.hide();
+      }
+      this.refreshAutoPromotedConnectables();
+      this.syncCollapsedPromotedConnectables();
+    }
   
-      //foreach of the connectables and locate outward connections
-      connectables.forEach(connectable => {
-        const connections = connectable.getConnections();
-        connections.forEach(connection => {
-          if(connectable.deletable.isDeleted()) return;
-          const connectedComponent = connection.connection.getOppositeConnectable(connectable).parent;
-          if (allChildComponents.includes(connectedComponent) === false) {
-            this.logger.log(`Connectable ${connectable.name} should be promoted`);
-            if (!outWardConnections.get(connectable)) outWardConnections.set(connectable, []);
-            outWardConnections.get(connectable).push({ connection: connection, connectedComponent: connectedComponent });
-          }
-          else{
-            // This is an internal connection that should be hidden
-            
-          }
-        });
-      });
-  
-      // foreach of the outwards append to container and reconnect it
-      const autoPromotedConnectables = Array.from(outWardConnections.keys());
-      this.container.setPromotedConnectables(autoPromotedConnectables);
-  
-      this.getCollapsedConnectables().forEach(connectable => {
-        (outWardConnections.get(connectable) ?? []).forEach(connectionMapItem => {
-          this.logger.log(`Need to add connection for ${connectionMapItem.connectedComponent.name}`);
-          this.konvaWorkspace.deleteConnectionView(connectionMapItem.connection.connection);
-          this.konvaWorkspace.addConnection(connectionMapItem.connection.connection);
-        });
-      });
+    refreshAutoPromotedConnectables() {
+      const descendants = new Set(this.container.getDescendants());
+      const promoted = [];
+      for (const child of descendants) {
+        if (!(child instanceof Component) || child.isSoftDeleted()) continue;
+        for (const port of child.getConnectables()) {
+          if (port.deletable.isDeleted()) continue;
+          const hasOutgoingConnection = port.getConnections().some(({ connection }) => {
+            if (connection.isSoftDeleted()) return false;
+            const other = connection.connectable1 === port ? connection.connectable2 : connection.connectable1;
+            return !descendants.has(other.parent);
+          });
+          if (hasOutgoingConnection) promoted.push(port);
+        }
+      }
+      const previous = this.container.autoPromotedConnectables;
+      if (previous.length !== promoted.length || previous.some((port, index) => port !== promoted[index])) {
+        this.container.setPromotedConnectables(promoted);
+      }
     }
   
     syncCollapsedPromotedConnectables() {
-      const existingConnectables = this.konvaContainerCollapsed.getKonvaConnectables().map((kc) => kc.connectable);
-      this.konvaContainerCollapsed.clearConnectables();
-      this.getCollapsedConnectables().forEach((connectable) => {
-        this.konvaContainerCollapsed.appendConnectable(connectable);
-      });
-      this.konvaContainerCollapsed.dealWithConnectableChange();
+      const existing = this.konvaContainerCollapsed.getKonvaConnectables().map((port) => port.connectable);
+      const connectables = this.getCollapsedConnectables();
+      if (existing.length === connectables.length && existing.every((port, index) => port === connectables[index])) return;
   
-      existingConnectables.forEach((connectable) => {
-        connectable.connections.forEach((connection) => {
-          this.konvaWorkspace.deleteConnectionView(connection.connection);
-          this.konvaWorkspace.addConnection(connection.connection);
-        });
-      });
+      const previous = new Set(existing);
+      const next = new Set(connectables);
+      this.konvaContainerCollapsed.syncConnectables(connectables);
+      this.rebindPromotedConnections([
+        ...existing.filter((port) => !next.has(port)),
+        ...connectables.filter((port) => !previous.has(port)),
+      ]);
+    }
+  
+    rebindPromotedConnections(connectables) {
+      const connections = new Set(connectables.flatMap((port) => port.getConnections().map(({ connection }) => connection)));
+      for (const connection of connections) {
+        this.konvaWorkspace.deleteConnectionView(connection);
+        this.konvaWorkspace.addConnection(connection);
+      }
     }
   
     getCollapsedConnectables() {
@@ -6719,12 +6733,7 @@
       this.container.clearPromotedConnectables();
       this.konvaContainerCollapsed.clearConnectables();
   
-      connectables.forEach(connectable => {
-        connectable.connections.forEach(connection => {
-          this.konvaWorkspace.deleteConnectionView(connection.connection);
-          this.konvaWorkspace.addConnection(connection.connection);
-        });
-      });
+      this.rebindPromotedConnections(connectables);
     }
   
     getChildComponents() {
@@ -6869,6 +6878,7 @@
           this.generatedAliases = new Map();
           this._componentName = typeof metadata?.componentName === 'string' ? metadata.componentName : '';
           this._args = metadata?.args ?? {};
+          this._libs = this.createLibraryHandles(metadata?.libraries ?? []);
           this._triggerNamesList = Array.from(this.triggers);
           this._timerNamesList = Array.from(this.timers);
           const timerIntervals = metadata?.timerIntervals instanceof Map
@@ -6898,6 +6908,10 @@
               {
                   name: 'args',
                   getValue: () => this._args,
+              },
+              {
+                  name: 'libs',
+                  getValue: () => this._libs,
               },
               {
                   name: 'propertyNames',
@@ -7014,8 +7028,19 @@
           return this.getChannelHandle(name);
       }
   
-      AddPeer(name, args = {}) {
-          postMessage({ command: 'add-peer', name, args });
+      createLibraryHandles(libraries) {
+          const buildBranch = ({ children, entryId, itemId }) => {
+              const branch = Object.create(null);
+              for (const child of children) {
+                  const handle = buildBranch(child);
+                  for (const key of child.keys) branch[key] = handle;
+              }
+              if (entryId !== undefined) {
+                  branch.addAsPeer = (args = {}) => postMessage({ command: 'add-peer', entryId, itemId, args });
+              }
+              return Object.freeze(branch);
+          };
+          return buildBranch({ children: libraries });
       }
   
       sendTargetedValue(sourceChannel, targetComponent, targetChannel, value) {
@@ -7799,7 +7824,11 @@
           const timerNamesList = this.buildTimerNamesList(component);
           const timerIntervalsMap = this.buildTimerIntervalsMap(component);
           const argsJson = JSON.stringify(component.executionArgs ?? {});
-          const definition = `const ctx = Context.create(properties, channels, channelTargets, { componentName: ${JSON.stringify(component.name)}, args: JSON.parse(${JSON.stringify(argsJson)}), triggerNames, timerNames, timerIntervals });`;
+          const librariesJson = JSON.stringify(
+              this.workspace?.projectController?.getPeerLibraryTree?.() ?? [],
+              (key, value) => key === 'name' ? undefined : value,
+          );
+          const definition = `const ctx = Context.create(properties, channels, channelTargets, { componentName: ${JSON.stringify(component.name)}, args: JSON.parse(${JSON.stringify(argsJson)}), libraries: JSON.parse(${JSON.stringify(librariesJson)}), triggerNames, timerNames, timerIntervals });`;
           const commandHandler = `onmessage = (e) => { const cmd = new WorkerCommand(e.data.cat, e.data.name, e.data.value); cmd.execute(); }`;
           return `${nameAliasHelperClass}\n\n${commandClass}\n\n${contextClass}\n\n${propertiesMap}\n\n${channelsList}\n\n${channelTargetsMap}\n\n${triggerNamesList}\n\n${timerNamesList}\n\n${timerIntervalsMap}\n\n${definition}\n\n${commandHandler}`;
       }
@@ -7906,7 +7935,8 @@
           }
   
           else if (this.command.command === 'add-peer') {
-              this.workspace?.executionEnvironment.addPeer(this.component, this.command.name, this.command.args);
+              const { entryId, itemId, args } = this.command;
+              this.workspace?.executionEnvironment.addPeer(this.component, entryId, itemId, args);
           }
   
           else if (this.command.command === 'connect') {
@@ -8111,13 +8141,13 @@
           });
       }
   
-      addPeer(source, name, args) {
+      addPeer(source, entryId, itemId, args) {
           const run = this.runtime;
           if (!run || !this.isRunning()) return;
           if (run.pendingPeers.length >= run.limits.maxPendingMessages) {
               throw new Error('Simulation peer placement queue limit exceeded.');
           }
-          run.pendingPeers.push({ source, name, args });
+          run.pendingPeers.push({ source, entryId, itemId, args });
           this.processPeerRequests(run);
       }
   
@@ -8126,11 +8156,11 @@
           run.placingPeer = true;
           try {
               while (this.runtime === run && this.isRunning() && run.pendingPeers.length) {
-                  const { source, name, args } = run.pendingPeers.shift();
+                  const { source, entryId, itemId, args } = run.pendingPeers.shift();
                   const workers = [];
                   try {
                       if (!this.workspace.getComponents().includes(source) || source.isSoftDeleted()) continue;
-                      const { components, placement } = this.workspace.projectController.addPeer(source, name, args);
+                      const { components, placement } = this.workspace.projectController.addPeer(source, entryId, itemId, args);
                       await placement;
                       if (this.runtime !== run) break;
                       const activeComponents = new Set(this.workspace.getComponents());
@@ -8147,7 +8177,7 @@
                       this.componentWorkers.push(...workers);
                   } catch (error) {
                       workers.forEach((worker) => worker.stop());
-                      this.componentCodeLogger?.log?.(`Could not add peer "${name}": ${error.message}`, {
+                      this.componentCodeLogger?.log?.(`Could not add library item as a peer: ${error.message}`, {
                           kind: 'error',
                           sourceId: source.id,
                           sourceLabel: source.name,
@@ -8206,8 +8236,8 @@
     konvaComponents = new Map();
     konvaConnections = new Map();
     konvaConnectables = new Map();
+    pendingPromotionChanges = new Set();
     peerGrowth = new Map();
-    peerReveals = new Set();
     peerOffsets = new Map();
     dragGroupKonvaComponents = new Set();
     draggingConnections = [];
@@ -8248,8 +8278,7 @@
         this.addContainer(container);
       });
       workspace.observable.addFieldListener("addConnection", (connection) => {
-        const view = this.addConnection(connection);
-        if (connection.animateCreation) view?.animateCreation(this.connectionLayer);
+        this.addWorkspaceConnection(connection);
       });
       workspace.executionEnvironment.observable.addFieldListener("runstate", (runState) => {
         if (runState === ExecutionEnvironment.runStateStopped) {
@@ -9233,10 +9262,6 @@
       return targetSize ? { ...size, expanded: targetSize } : size;
     }
   
-    getPersistentContainerExpanded(model) {
-      return model.expanded && !this.peerReveals.has(model);
-    }
-  
     getPersistentModelSize(model) {
       const size = this.getModelSize(model);
       const growth = this.peerGrowth.get(model);
@@ -9250,7 +9275,7 @@
         getBounds: (child) => {
           if (child.model.ephemeral || child.model.isSoftDeleted?.()) return null;
           const isContainer = child.model instanceof Container;
-          const expanded = isContainer && this.getPersistentContainerExpanded(child.model);
+          const expanded = isContainer && child.model.expanded;
           const bounds = isContainer ? child.getBodyBounds(expanded) : container.getChildBounds(child);
           const position = this.getModelPosition(child.model) ?? bounds;
           const savedPosition = this.getPersistentModelPosition(child.model) ?? position;
@@ -9272,12 +9297,6 @@
     }
   
     restorePeerLayout() {
-      const revealed = [...this.peerReveals].sort((a, b) => this.getContainerDepth(b) - this.getContainerDepth(a));
-      for (const model of revealed) {
-        if (model.expanded && this.konvaComponents.has(model)) model.collapse();
-      }
-      this.peerReveals.clear();
-  
       const positions = new Map();
       for (const model of this.peerOffsets.keys()) {
         if (this.konvaComponents.has(model)) positions.set(model, this.getPersistentModelPosition(model));
@@ -9344,14 +9363,9 @@
     }
   
     placePeer(source, peer, models, connections) {
-      const ancestors = this.getModelAncestorContainers(source);
+      const ancestors = this.getModelAncestorContainers(source).reverse();
       const previousBounds = new Map(ancestors.map((model) => [model, this.getModelBounds(model)]));
-      for (const model of ancestors) {
-        if (model.expanded) continue;
-        this.peerReveals.add(model);
-        model.expand();
-      }
-      ancestors.reverse();
+      const hidden = ancestors.some((model) => !model.expanded);
       const [parent] = ancestors;
       const [peerView, parentView] = [this.getKonvaComponent(peer), this.getKonvaComponent(parent)];
       const area = parentView?.getChildLayoutBounds();
@@ -9379,6 +9393,10 @@
         ...models.map((model) => this.getKonvaComponent(model)),
         ...connections.map((connection) => this.konvaConnections.get(connection)),
       ].filter(Boolean);
+      if (hidden) {
+        views.forEach((view) => view.hide());
+        return;
+      }
       return this.animatePeerPlacement(changed, views, shifts);
     }
   
@@ -9627,8 +9645,9 @@
     }
   
     getKonvaConnectable(connectable) {
+      const isVisible = (port) => port.getKonvaElement?.()?.isVisible?.() ?? !port.konvaComponent?.isHidden?.();
       const cachedConnectable = this.konvaConnectables.get(connectable);
-      if (cachedConnectable && !cachedConnectable.konvaComponent?.isHidden?.()) {
+      if (cachedConnectable && isVisible(cachedConnectable)) {
         return cachedConnectable;
       }
   
@@ -9637,7 +9656,7 @@
       for (const konvaComponent of this.konvaComponents.values()) {
         for (const konvaConnectable of konvaComponent.getKonvaConnectables()) {
           if (konvaConnectable.connectable === connectable) {
-            if (konvaConnectable.konvaComponent?.isHidden?.()) {
+            if (!isVisible(konvaConnectable)) {
               hiddenMatch ??= konvaConnectable;
               continue;
             }
@@ -9877,7 +9896,47 @@
       return normalizedSettings;
     }
   
-    //Add connection.UI for given connection.Model by deriving components
+    addWorkspaceConnection(connection) {
+      const listenerKey = Symbol();
+      const scheduleRefresh = () => {
+        // Wait until endpoint removal and any batched deletes have finished.
+        if (!this.pendingPromotionChanges.size) {
+          Promise.resolve().then(() => this.flushConnectionPromotionChanges());
+        }
+        this.pendingPromotionChanges.add(connection);
+      };
+      connection.observable.addFieldListener("softdelete", scheduleRefresh, listenerKey);
+      connection.observable.addFieldListener("softundelete", scheduleRefresh, listenerKey);
+      connection.observable.addFieldListener("delete", () => {
+        connection.observable.detachListener(listenerKey);
+        scheduleRefresh();
+      }, listenerKey);
+  
+      this.refreshConnectionPromotions([connection]);
+      const view = this.konvaConnections.get(connection) ?? this.addConnection(connection);
+      if (connection.animateCreation) view?.animateCreation(this.connectionLayer);
+      return view;
+    }
+  
+    flushConnectionPromotionChanges() {
+      const changed = [...this.pendingPromotionChanges];
+      this.pendingPromotionChanges.clear();
+      this.refreshConnectionPromotions(changed);
+    }
+  
+    refreshConnectionPromotions(connections) {
+      const ancestors = new Set();
+      for (const connection of connections) {
+        for (const endpoint of [connection.connectable1, connection.connectable2]) {
+          for (const ancestor of this.getModelAncestorContainers(endpoint.parent)) ancestors.add(ancestor);
+        }
+      }
+      const innerFirst = [...ancestors].sort((a, b) => this.getContainerDepth(b) - this.getContainerDepth(a));
+      for (const container of innerFirst) {
+        if (!container.expanded) this.getKonvaComponent(container)?.refreshAutoPromotedConnectables();
+      }
+    }
+  
     addConnection(connection) {
       const konvaConnectable1 = this.getKonvaConnectable(connection.connectable1);
       const konvaConnectable2 = this.getKonvaConnectable(connection.connectable2);
@@ -9914,6 +9973,7 @@
       this.konvaConnections.set(connection, konvaConnection);
       const konvaConnectorElement = konvaConnection.getKonvaElement();
       this.connectionLayer.add(konvaConnectorElement);
+      if (konvaConnection.hasHiddenEndpoint()) konvaConnection.hide();
       konvaConnectable1.updateSocketVisibility();
       konvaConnectable2.updateSocketVisibility();
       return konvaConnection;
@@ -10018,8 +10078,7 @@
       });
     }
   
-    ensureAncestorsFit(konvaComponent, { previousBounds, shifts } = {}) {
-      const temporary = konvaComponent?.model?.ephemeral;
+    ensureAncestorsFit(konvaComponent, { temporary = konvaComponent?.model?.ephemeral, previousBounds, shifts } = {}) {
       let parentModel = konvaComponent?.model?.getParent?.();
       while (parentModel) {
         const parentUI = this.konvaComponents.get(parentModel);
@@ -10028,11 +10087,16 @@
           const container = parentUI.konvaContainerExpanded;
           const from = trackGrowth ? container.getCanvasSize() : null;
           const bounds = temporary ? previousBounds?.get(parentModel) ?? parentUI.getBodyBounds() : null;
-          parentUI.ensureFitsChildren();
+          if (temporary) {
+            container.resizeToFitChildren({ includeHidden: true });
+          } else {
+            parentUI.ensureFitsChildren();
+          }
           if (from) {
             this.recordPeerGrowth(parentModel, from, container.getCanvasSize());
           }
           if (bounds) this.makeRoomForExpandedPeer(parentModel, bounds, shifts);
+          if (temporary && !parentModel.expanded) break;
         }
         parentModel = parentModel.getParent?.();
       }
@@ -10900,8 +10964,9 @@
           this.lineDash = this.bezierLine.dash();
           this.updateLineControlPoints();
           this.group = new Konva.Group({
-              groupModel: this
-            });
+              groupModel: this,
+              visible: !connection.isSoftDeleted?.(),
+          });
   
           this.bezierLine.on('pointerdown', (e) => {
               this.konvaWorkspace.workspace.selectItem(this.connection, e.evt.shiftKey);
@@ -11122,11 +11187,26 @@
       }
   
       unhide(){
+          if (this.#isDeleted) return;
+          if (this.hasHiddenEndpoint()) {
+              this.hide();
+              return;
+          }
           this.#isHidden = false;
+          if (this.connection.isSoftDeleted?.()) return;
           this.group.show();
           this.konvaPackets.forEach((konvaPacket) => {
               konvaPacket.unhide();
           });
+      }
+  
+      hasHiddenEndpoint() {
+          const [first, second] = [this.konvaConnectable1, this.konvaConnectable2];
+          const sameCollapsedContainer = first.konvaComponent === second.konvaComponent
+              && first.konvaComponent?.model instanceof Container;
+          return sameCollapsedContainer || [first, second].some((endpoint) => (
+              endpoint.getKonvaElement?.()?.isVisible?.() === false
+          ));
       }
   
       softDeleteConnection() {
@@ -11139,14 +11219,10 @@
       }
   
       softUndeleteConnection() {
-          if(this.#isHidden === false && this.#isDeleted === false) {
-              this.group.show();
-              this.konvaPackets.forEach((konvaPacket) => {
-                  konvaPacket.unhide();
-              });
-              this.group.getLayer()?.batchDraw?.();
-              this.refreshSocketVisibility();
-          }
+          if (this.#isDeleted) return;
+          this.unhide();
+          this.group.getLayer()?.batchDraw?.();
+          this.refreshSocketVisibility();
       }
   
       getKonvaElement() {
@@ -11732,7 +11808,7 @@
         parentId: includedModelSet && parent && !includedModelSet.has(parent)
           ? null
           : parent?.id ?? null,
-        expanded: this.konvaWorkspace.getPersistentContainerExpanded?.(container) ?? container.expanded,
+        expanded: container.expanded,
         manualPromotedProperties: container.getManualPromotedPropertyRefs()
           .filter((propertyRef) => !includedComponentIds || includedComponentIds.has(propertyRef.componentId))
           .filter((propertyRef) => {
@@ -12985,6 +13061,7 @@
     }
   
     notifyLibraryChange() {
+      this.peerLibraryTree = null;
       this.observable.fireFieldListener('libraries', this.getLibrarySummaries());
       this.observable.fireFieldListener('library', this.getComponentLibrarySummaries());
     }
@@ -13153,6 +13230,54 @@
   
     getLibraries() {
       return this.libraries.map((library) => this.cloneLibraryRecord(library));
+    }
+  
+    getPeerLibraryTree() {
+      if (this.peerLibraryTree) return this.peerLibraryTree;
+  
+      const assignKeys = (nodes, reserved = []) => {
+        const counts = new Map();
+        for (const { name } of nodes) counts.set(name, (counts.get(name) ?? 0) + 1);
+        const used = new Set([...counts.keys(), ...reserved]);
+        return nodes.map((node) => {
+          const { name } = node;
+          const exact = counts.get(name) === 1 && !reserved.includes(name);
+          const base = NameAliasHelper.toCamelCaseIdentifier(name) || 'item';
+          let alias = base;
+          if (!(exact && alias === name)) {
+            for (let suffix = 2; used.has(alias); suffix++) alias = `${base}${suffix}`;
+          }
+          used.add(alias);
+          return { ...node, keys: exact && alias !== name ? [alias, name] : [alias] };
+        });
+      };
+  
+      const buildEntry = (entry) => {
+        const childrenByParent = new Map();
+        const items = new Map((entry.snapshot?.items ?? []).map((item) => [item.id, item]));
+        for (const item of items.values()) {
+          if (item.type !== 'component' && item.type !== 'container') continue;
+          const parentId = item.parentId ?? null;
+          if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+          childrenByParent.get(parentId).push(item);
+        }
+        const [root] = childrenByParent.get(null) ?? [];
+        if (!root) return null;
+  
+        const buildItem = (item, name = item.name) => ({
+          name,
+          entryId: entry.id,
+          itemId: item.id,
+          children: assignKeys((childrenByParent.get(item.id) ?? []).map((child) => buildItem(child)), ['addAsPeer']),
+        });
+        return buildItem(root, entry.name);
+      };
+  
+      this.peerLibraryTree = assignKeys(this.libraries.map((library) => ({
+        name: library.name,
+        children: assignKeys((library.entries ?? []).map(buildEntry).filter(Boolean)),
+      })));
+      return this.peerLibraryTree;
     }
   
     getLibrarySummaries() {
@@ -13488,6 +13613,10 @@
   
     getLibraries() {
       return this.project.getLibraries();
+    }
+  
+    getPeerLibraryTree() {
+      return this.project.getPeerLibraryTree();
     }
   
     getLibrarySummaries() {
@@ -14089,16 +14218,12 @@
       return this.importLibraryEntry(id).libraryEntry;
     }
   
-    addPeer(source, name, args) {
-      const matches = this.project.getComponentLibrarySummaries().filter((entry) => (
-        entry.name === name && ['component', 'container'].includes(entry.rootType)
-      ));
-      if (matches.length !== 1) {
-        throw new Error(matches.length ? 'Library entry name is ambiguous.' : 'Library entry not found.');
+    addPeer(source, entryId, itemId, args) {
+      const item = this.resolveLibraryImportSource(entryId, itemId);
+      if (item.rootType !== 'component' && item.rootType !== 'container') {
+        throw new Error('Only library components and containers can be added as peers.');
       }
-  
-      const entry = this.project.getLibraryEntry(matches[0].id);
-      const snapshot = this.workspacePersistence.migrateSnapshot(entry.snapshot);
+      const snapshot = this.workspacePersistence.migrateSnapshot(item.snapshot);
       const newComponentCount = snapshot.items.filter((item) => item.type === 'component').length;
       if (this.workspace.getComponents().length + newComponentCount > ExecutionEnvironment.maxComponents) {
         throw new Error('Simulation component limit exceeded.');
@@ -24706,7 +24831,7 @@
                       'ctx.addChannel("Telemetry Out") creates an unconnected channel for the current simulation run and returns its handle. If that exact name already exists, it returns its handle. New channels disappear on Stop or Restart and are excluded from model saves.',
                       'ctx["Telemetry Out"].connect("Monitor", "Telemetry In") connects this channel to the named channel on Monitor for this run. Property handles also support connect(targetComponentName, targetConnectableName) to link two properties. Use exact target names. Stop and Restart remove script-created connections, and model saves omit them.',
                       'ctx["Telemetry Out"].removeConnection("Monitor") disconnects this channel from the named component for the current run. Call ctx["Telemetry Out"].removeConnections() to disconnect all its links. Stop and Restart restore disconnected model links.',
-                      'ctx.AddPeer("LibraryItemName", { argument1: "hello" }) copies a uniquely named component or container from a project library into the calling component’s parent. Every copied component starts with its own ctx.args object. Stop and Restart remove the copies, and model saves omit them.',
+                      'Use ctx.libs to browse project libraries. ctx.libs.myLibrary.container.addAsPeer({ argument1: "hello" }) copies that container into the calling component’s parent. For nested items, use ctx.libs.myLibrary.container.innerContainer.component.addAsPeer({ argument1: "hello" }). Every copied component starts with its own ctx.args object. Stop and Restart remove the copies, and model saves omit them.',
                       'Targeted sends require a real connection. For a connected Remote Command channel, Vehicle Gateway component and Command In channel, use ctx["Remote Command"]["Vehicle Gateway"]["Command In"](payload). Do not invent routes from component names alone.',
                       'ctx.sendTargetedValue(sourceChannel, targetComponent, targetChannel, payload) accepts exact raw names and uses existing connections only. A target handle .send(payload) is available only when exactly one route exists to that target component.',
                       'Use ctx.trigger("Start Cycle") to fire a declared trigger. Use ctx.setTimerInterval("Sample Tick", 1000) to change a declared timer. Timer writes must be between 10 and 2147483647 milliseconds.',
@@ -30659,7 +30784,7 @@
           return 2;
       }
   
-      static buildContextCompletionItems(component, activeEntry = null) {
+      static buildContextCompletionItems(component, activeEntry = null, libraries = []) {
           if (!component) return [];
   
           const items = [];
@@ -30682,12 +30807,11 @@
                   matchPrefixes: ['ctx.args'],
               },
               {
-                  label: 'ctx.AddPeer(name, args)',
-                  insertText: 'ctx.AddPeer()',
-                  cursorOffset: 'ctx.AddPeer('.length,
-                  meta: 'Method',
-                  detail: 'Copy a library entry beside this component for the current run and pass optional arguments to it.',
-                  matchPrefixes: ['ctx.AddPeer'],
+                  label: 'ctx.libs',
+                  insertText: 'ctx.libs',
+                  meta: 'Object',
+                  detail: 'Project libraries and their items.',
+                  matchPrefixes: ['ctx.libs'],
               },
               {
                   label: 'ctx.log(value)',
@@ -31152,6 +31276,27 @@
               });
           });
   
+          const addLibraryCompletions = (nodes, prefix) => {
+              for (const node of nodes) {
+                  const path = [...prefix, node.keys[0]];
+                  pushItem(CodePanel.buildContextCompletionItem(path, node.entryId === undefined ? 'Library' : 'Library item', node.name));
+                  if (node.entryId !== undefined) {
+                      const expression = CodePanel.createContextExpression([...path, 'addAsPeer']);
+                      pushItem(CodePanel.buildContextCompletionItem(
+                          [...path, 'addAsPeer'],
+                          'Method',
+                          'Copy this item beside the current component for this run.',
+                          {
+                              label: `${expression}(args)`,
+                              insertText: `${expression}()`,
+                              cursorOffset: `${expression}(`.length,
+                          },
+                      ));
+                  }
+                  addLibraryCompletions(node.children, path);
+              }
+          };
+          addLibraryCompletions(libraries, ['ctx', 'libs']);
           return items;
       }
   
@@ -31318,7 +31463,10 @@
           }
   
           const previousSelectedLabel = this.editorCompletions[this.selectedEditorCompletionIndex]?.label ?? '';
-          const catalog = CodePanel.buildContextCompletionItems(this.selectedComponent, activeEntry);
+          const libraries = request.text.toLowerCase().startsWith('ctx.libs.')
+              ? this.workspace.projectController?.getPeerLibraryTree?.()
+              : undefined;
+          const catalog = CodePanel.buildContextCompletionItems(this.selectedComponent, activeEntry, libraries);
           const nextCompletions = CodePanel.getMatchingContextCompletions(catalog, request);
           if (!nextCompletions.length) {
               this.closeEditorCompletions();
@@ -38929,7 +39077,7 @@
       }
     }
   </style>
-  <meta name="jigbox-build-version" content="12">
+  <meta name="jigbox-build-version" content="14">
 </head>
 
 <body>
