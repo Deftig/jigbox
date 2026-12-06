@@ -1781,6 +1781,8 @@
           'settings.runtime.maxPendingMessages': 'Startup queue (messages)',
           'settings.runtime.maxPendingMessagesDescription': 'Maximum messages per component startup queue.',
           'settings.featureGates': 'Feature Gates',
+          'settings.saveButton': 'Save Button',
+          'settings.saveButtonDescription': 'Show a button at the left of the toolbar to save the current project in this browser.',
           'settings.libraryWindow': 'Library Window',
           'settings.libraryWindowDescription': 'Show the Library window button in the toolbar menu.',
           'settings.projectDataPanel': 'Project Data Panel',
@@ -1982,6 +1984,8 @@
           'settings.runtime.maxPendingMessages': 'Startwarteschlange (Nachrichten)',
           'settings.runtime.maxPendingMessagesDescription': 'Maximale Nachrichten pro Startwarteschlange einer Komponente.',
           'settings.featureGates': 'Funktionsschalter',
+          'settings.saveButton': 'Speichern-Schaltfläche',
+          'settings.saveButtonDescription': 'Zeigt links in der Symbolleiste eine Schaltfläche an, die das aktuelle Projekt in diesem Browser speichert.',
           'settings.libraryWindow': 'Bibliotheksfenster',
           'settings.libraryWindowDescription': 'Zeigt die Schaltflache fur das Bibliotheksfenster in der Symbolleiste an.',
           'settings.projectDataPanel': 'Projektdaten-Bereich',
@@ -2345,6 +2349,7 @@
       enableComponentHighlighting: false,
       enableConnectorHighlighting: true,
       enableGridSnapping: false,
+      showSaveButtonInToolbar: false,
       showLibraryWindowInToolbar: false,
       showProjectDataWindowInToolbar: false,
       showLogWindowInToolbar: false,
@@ -2386,6 +2391,7 @@
         enableComponentHighlighting: settings?.enableComponentHighlighting === true,
         enableConnectorHighlighting: settings?.enableConnectorHighlighting === true,
         enableGridSnapping: settings?.enableGridSnapping === true,
+        showSaveButtonInToolbar: settings?.showSaveButtonInToolbar === true,
         showLibraryWindowInToolbar: settings?.showLibraryWindowInToolbar === true,
         showProjectDataWindowInToolbar: settings?.showProjectDataWindowInToolbar === true,
         showLogWindowInToolbar: settings?.showLogWindowInToolbar === true,
@@ -6864,6 +6870,8 @@
   <!-- inlined from ./lib/Code/Context.js -->
   <script>
   class Context {
+      #acceptHandlers = { channel: new Map(), property: new Map() };
+  
       constructor(properties, channels, channelTargets = [], metadata = {}) {
           this.properties = properties;
           this.channels = new Set(channels);
@@ -6897,6 +6905,15 @@
           ctx.installAliases(ctx);
           ctx.installAliases(globalThis);
           return ctx;
+      }
+  
+      static runAcceptHandlers(ctx, category, name, value) {
+          const handlers = ctx.#acceptHandlers[category].get(name);
+          if (!handlers) return;
+          // Changes to the registry during a callback take effect on the next event.
+          for (const handler of [...handlers.values()]) {
+              handler(value);
+          }
       }
   
       installContextMetadata() {
@@ -7225,6 +7242,7 @@
               const handle = {};
               this.defineHandleMetadata(handle, name, camelCaseName, 'property');
               this.installConnectMethod(handle, name);
+              this.#installAcceptHandlerMethods(handle, name, ['property']);
               this.defineHandleProperty(handle, 'value', {
                   get: () => this.getValue(name),
                   set: (value) => this.setValue(name, value),
@@ -7249,7 +7267,7 @@
   
       getHybridHandle(name) {
           if (!this.hybridHandles.has(name)) {
-              const handle = this.createChannelHandle(name);
+              const handle = this.createChannelHandle(name, ['channel', 'property']);
               this.defineHandleMetadata(
                   handle,
                   name,
@@ -7306,7 +7324,7 @@
           return this.timerHandles.get(name);
       }
   
-      createChannelHandle(name) {
+      createChannelHandle(name, categories = ['channel']) {
           const handle = {};
           this.defineHandleMetadata(
               handle,
@@ -7315,6 +7333,7 @@
               'channel',
           );
           this.installConnectMethod(handle, name);
+          this.#installAcceptHandlerMethods(handle, name, categories);
           this.defineHandleProperty(handle, 'send', (value) => this.sendValue(name, value));
           this.defineHandleProperty(handle, 'removeConnection', (targetComponentName) => {
               postMessage({ command: 'remove-connection', channel: name, targetComponent: targetComponentName });
@@ -7380,6 +7399,26 @@
           });
   
           return handle;
+      }
+  
+      #installAcceptHandlerMethods(handle, name, categories) {
+          const registries = categories.map(category => {
+              const registry = this.#acceptHandlers[category];
+              if (!registry.has(name)) registry.set(name, new Map());
+              return registry.get(name);
+          });
+          this.defineHandleProperty(handle, 'addHandler', (handlerName, handler) => {
+              if (typeof handlerName !== 'string' || !handlerName.trim() || typeof handler !== 'function') {
+                  throw new TypeError('Expected a non-empty handler name and a function.');
+              }
+              registries.forEach(registry => registry.set(handlerName, handler));
+          });
+          this.defineHandleProperty(handle, 'removeHandler', (handlerName) => {
+              registries.forEach(registry => registry.delete(handlerName));
+          });
+          this.defineHandleProperty(handle, 'removeHandlers', () => {
+              registries.forEach(registry => registry.clear());
+          });
       }
   
       installConnectMethod(handle, name) {
@@ -8039,12 +8078,14 @@
               if (typeof onChannelAccept === 'function') {
                   onChannelAccept(this.name, this.value);
               }
+              Context.runAcceptHandlers(ctx, this.category, this.name, this.value);
           }
           else if (this.category === 'property') {
               ctx.properties.set(this.name, this.value);
               if (typeof onPropertyChange === 'function') {
                   onPropertyChange(this.name, this.value);
               }
+              Context.runAcceptHandlers(ctx, this.category, this.name, this.value);
           }
           else if (this.category === 'trigger') {
               if (typeof onTrigger === 'function') {
@@ -19581,6 +19622,7 @@
   const ButtonSymbols = Object.freeze({
       project: '🗊',
       persistence: '🗀',
+      save: '🖫',
       workspace: '🗉',
       settings: '⚙',
       library: '🕮',
@@ -23585,6 +23627,10 @@
               this.t('settings.connectorHighlighting'),
               this.t('settings.connectorHighlightingDescription'),
           );
+          this.saveButtonVisibilityToggle?.setLabels?.(
+              this.t('settings.saveButton'),
+              this.t('settings.saveButtonDescription'),
+          );
           this.libraryWindowVisibilityToggle?.setLabels?.(
               this.t('settings.libraryWindow'),
               this.t('settings.libraryWindowDescription'),
@@ -23685,6 +23731,7 @@
               this.helpToolbarGroup.setAttribute('aria-label', this.t('toolbar.help'));
           }
   
+          this.setToolbarButtonTooltip(this.btnToolbarSave, this.t('persistence.saveCurrentProject'));
           this.setToolbarButtonTooltip(this.btnPersistencePanel, this.t('toolbar.openPersistence'));
           this.setToolbarButtonTooltip(this.btnSettingsPanel, this.t('toolbar.openSettings'));
           this.setToolbarButtonTooltip(this.btnNavigatorPanel, this.t('toolbar.openNavigator'));
@@ -24150,17 +24197,7 @@
           const browserCacheActions = this.panelHelper.createElement('div', 'dp-inline-actions');
   
           this.btnSaveToBrowser = this.panelHelper.makeButton('secondary', this.t('persistence.saveCurrentProject'), () => {
-              try {
-                  const savedProject = this.persistence.saveToBrowserCache();
-                  this.loadTextarea.value = this.persistence.serialize();
-                  this.renderBrowserCacheProjectList();
-                  this.setStatus(this.t('status.savedProjectToBrowser', {
-                      name: savedProject.name,
-                  }));
-              } catch (error) {
-                  console.error('Failed to save project to browser storage.', error);
-                  this.setStatus(error.message || this.t('status.browserSaveFailed'));
-              }
+              this.saveCurrentProjectToBrowser();
           });
           browserCacheActions.appendChild(this.btnSaveToBrowser);
           browserCacheCard.body.appendChild(browserCacheActions);
@@ -24172,6 +24209,20 @@
           persistencePanelItem.appendChild(shell);
           this.syncProjectDataPanelVisibility();
           this.renderBrowserCacheProjectList();
+      }
+  
+      saveCurrentProjectToBrowser() {
+          try {
+              const savedProject = this.persistence.saveToBrowserCache();
+              this.loadTextarea.value = this.persistence.serialize();
+              this.renderBrowserCacheProjectList();
+              this.setStatus(this.t('status.savedProjectToBrowser', {
+                  name: savedProject.name,
+              }));
+          } catch (error) {
+              console.error('Failed to save project to browser storage.', error);
+              this.setStatus(error.message || this.t('status.browserSaveFailed'));
+          }
       }
   
       buildHelpPanel() {
@@ -24829,6 +24880,8 @@
                       'Use Number(ctx.getValue("Tank Level")) for arithmetic, String(...) for text, and JSON.parse(...) only for known JSON strings. Boolean("false") is true, so do not use it to parse boolean strings.',
                       'Send through a declared channel with ctx["Telemetry Out"].send(payload). Never assign to a channel handle. ctx.sendValue("Telemetry Out", payload) also works, but its name argument must be the exact raw channel name.',
                       'ctx.addChannel("Telemetry Out") creates an unconnected channel for the current simulation run and returns its handle. If that exact name already exists, it returns its handle. New channels disappear on Stop or Restart and are excluded from model saves.',
+                      'Register runtime callbacks in shared code or an event handler with handle.addHandler("name", value => { /* logic */ }). This works on declared and runtime-created channels for incoming values, and on properties for changes after the value is updated. A handle shared by a channel and property registers for both.',
+                      'A repeated handler name replaces the previous callback on that handle. Use handle.removeHandler("name") to remove one runtime callback or handle.removeHandlers() to clear them. Named callbacks run after structured or legacy handlers and last for the current run.',
                       'ctx["Telemetry Out"].connect("Monitor", "Telemetry In") connects this channel to the named channel on Monitor for this run. Property handles also support connect(targetComponentName, targetConnectableName) to link two properties. Use exact target names. Stop and Restart remove script-created connections, and model saves omit them.',
                       'ctx["Telemetry Out"].removeConnection("Monitor") disconnects this channel from the named component for the current run. Call ctx["Telemetry Out"].removeConnections() to disconnect all its links. Stop and Restart restore disconnected model links.',
                       'Use ctx.libs to browse project libraries. ctx.libs.myLibrary.container.addAsPeer({ argument1: "hello" }) copies that container into the calling component’s parent. For nested items, use ctx.libs.myLibrary.container.innerContainer.component.addAsPeer({ argument1: "hello" }). Every copied component starts with its own ctx.args object. Stop and Restart remove the copies, and model saves omit them.',
@@ -25183,6 +25236,16 @@
       buildFeatureGatesCard() {
           const featureGatesCard = this.panelHelper.createSectionCard(this.t('settings.featureGates'));
   
+          this.saveButtonVisibilityToggle = this.createSettingToggleRow(
+              this.t('settings.saveButton'),
+              this.t('settings.saveButtonDescription'),
+              (nextValue) => {
+                  this.appSettings.setSettings({
+                      showSaveButtonInToolbar: nextValue,
+                  });
+              },
+          );
+  
           this.libraryWindowVisibilityToggle = this.createSettingToggleRow(
               this.t('settings.libraryWindow'),
               this.t('settings.libraryWindowDescription'),
@@ -25244,6 +25307,7 @@
           );
   
           [
+              this.saveButtonVisibilityToggle,
               this.libraryWindowVisibilityToggle,
               this.projectDataPanelVisibilityToggle,
               this.logWindowVisibilityToggle,
@@ -25785,9 +25849,13 @@
   
           const persistenceGroup = this.createToolbarGroup(this.t('toolbar.persistence'));
           this.persistenceToolbarGroup = persistenceGroup;
+          this.btnToolbarSave = this.makeToolbarButton(ButtonSymbols.save, this.t('persistence.saveCurrentProject'), () => {
+              this.saveCurrentProjectToBrowser();
+          });
           this.btnPersistencePanel = this.makeToolbarButton(ButtonSymbols.persistence, this.t('toolbar.openPersistence'), () => {
               this.persistencePanel.open();
           });
+          persistenceGroup.appendChild(this.btnToolbarSave);
           persistenceGroup.appendChild(this.btnPersistencePanel);
   
           const workspaceProjectGroup = this.createToolbarGroup(this.t('toolbar.projectWorkspace'));
@@ -26205,9 +26273,10 @@
               this.workspacePanelSelect.disabled = isRunning;
           }
           this.loadTextarea.disabled = isRunning;
-          if (this.btnSaveToBrowser) {
-              this.btnSaveToBrowser.disabled = isRunning || this.persistence?.isBrowserCacheAvailable?.() === false;
-          }
+          const browserSaveDisabled = isRunning || this.persistence?.isBrowserCacheAvailable?.() === false;
+          [this.btnSaveToBrowser, this.btnToolbarSave].forEach((button) => {
+              if (button) button.disabled = browserSaveDisabled;
+          });
   
           this.syncLibraryCaptureState();
           this.syncLibraryActionState();
@@ -26237,6 +26306,9 @@
           const nextSettings = AppSettings.normalizeSettings(
               settings ?? this.appSettings?.getSettings?.() ?? AppSettings.createDefaultSettings(),
           );
+          if (this.btnToolbarSave) {
+              this.btnToolbarSave.hidden = nextSettings.showSaveButtonInToolbar !== true;
+          }
           if (this.btnLibraryPanel) {
               this.btnLibraryPanel.hidden = nextSettings.showLibraryWindowInToolbar !== true;
           }
@@ -26272,6 +26344,7 @@
           this.gridSnappingToggle?.toggle?.setChecked?.(nextSettings.enableGridSnapping === true);
           this.componentHighlightingToggle?.toggle?.setChecked?.(nextSettings.enableComponentHighlighting === true);
           this.connectorHighlightingToggle?.toggle?.setChecked?.(nextSettings.enableConnectorHighlighting === true);
+          this.saveButtonVisibilityToggle?.toggle?.setChecked?.(nextSettings.showSaveButtonInToolbar === true);
           this.libraryWindowVisibilityToggle?.toggle?.setChecked?.(nextSettings.showLibraryWindowInToolbar === true);
           this.projectDataPanelVisibilityToggle?.toggle?.setChecked?.(nextSettings.showProjectDataWindowInToolbar === true);
           this.logWindowVisibilityToggle?.toggle?.setChecked?.(nextSettings.showLogWindowInToolbar === true);
@@ -31090,19 +31163,26 @@
                   }
   
                   if (alias.isProperty || alias.isChannel) {
-                      const expression = `${baseExpression}.connect`;
-                      pushItem(CodePanel.buildContextCompletionItem(
-                          pathSegments,
-                          'Method',
-                          'Connect this channel or property to a matching member for this simulation run.',
-                          {
-                              label: `${expression}(targetComponentName, targetConnectableName)`,
-                              insertText: `${expression}()`,
-                              cursorOffset: expression.length + 1,
-                              priority,
-                              matchPrefixes: [`ctx.${nameVariant}.connect`],
-                          },
-                      ));
+                      [
+                          ['connect', 'targetComponentName, targetConnectableName', 'Connect this channel or property to a matching member for this simulation run.'],
+                          ['addHandler', 'name, callback', 'Register or replace a named callback for incoming channel values or property changes.'],
+                          ['removeHandler', 'name', 'Remove one named runtime handler.'],
+                          ['removeHandlers', '', 'Remove all runtime handlers on this member.'],
+                      ].forEach(([method, args, detail]) => {
+                          const expression = `${baseExpression}.${method}`;
+                          pushItem(CodePanel.buildContextCompletionItem(
+                              pathSegments,
+                              'Method',
+                              detail,
+                              {
+                                  label: `${expression}(${args})`,
+                                  insertText: `${expression}()`,
+                                  cursorOffset: expression.length + 1,
+                                  priority,
+                                  matchPrefixes: [`ctx.${nameVariant}.${method}`],
+                              },
+                          ));
+                      });
                   }
   
                   if (alias.isTrigger) {
@@ -39077,7 +39157,7 @@
       }
     }
   </style>
-  <meta name="jigbox-build-version" content="14">
+  <meta name="jigbox-build-version" content="15">
 </head>
 
 <body>
